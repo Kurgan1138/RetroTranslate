@@ -1,3 +1,5 @@
+# Note: 
+This is a 100% vibecoded by Gemini Hydrogen and Qwen4 run locally. But human tested by me. Feel free to fork it or do whatever with the code. Ultimately I was the ideas guy and tester for this project.
 # Retrotranslate
 
 An all-in-one, local-first, real-time retro game translation suite for **BizHawk**, powered by local AI (any OpenAI-compatible VLM/LLM server such as `llama.cpp`, Ollama, or LM Studio) and local **Whisper** (`faster-whisper`) for live audio subtitles.

@@ -1,0 +1,801 @@
+"""FastAPI WebSocket hub + pipeline orchestration (Task 1.5).
+
+Wires the pieces together per ``docs/01-architecture.md`` and
+``docs/04-overlay-and-ux.md``:
+
+* ``BizHawkBridge`` (TCP 8766) feeds frames into the vision
+  :class:`~app.vision.stability.StabilityGate`.
+* Stable frames go through :class:`~app.llm.translator.Translator`
+  (OCR -> cache -> translate) and are broadcast to overlay clients as
+  ``{"type": "translation", ...}``.
+* ``EmuHawk`` client-area rects are broadcast as ``{"type": "window_rect", ...}``
+  so the transparent overlay can track the game window.
+* Overlay commands (``set_roi``, ``trigger_ocr``, ``update_glossary``,
+  ``toggle_stt``, ``start_auto_hook``) are handled on ``/ws``.
+
+Run with::
+
+    python -m backend.app.main            # or: uvicorn backend.app.main:app
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import logging
+import os
+import signal
+import time
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, WebSocket
+from PIL import Image
+
+from .audio import (
+    AudioCaptureError,
+    ProcessAudioCapture,
+    SileroVadSegmenter,
+    SttPipeline,
+    SubtitleLine,
+    WhisperTranscriber,
+)
+from .bridge_client import BizHawkBridge, BridgeError
+from .llm import LLMConfig, TranslationCache, Translator, make_client
+from .memory import AgentError, AutoHookAgent, MemoryHook, ProfileStore, Tbl
+from .vision import (
+    FrameReady,
+    NormalizedRoi,
+    Roi,
+    StabilityGate,
+    crop_roi,
+    isolate_text,
+    load_frame,
+    to_data_url,
+)
+from .window_tracker import WindowTracker
+
+logger = logging.getLogger("retrotranslate.hub")
+
+WS_PATH = "/ws"
+FRAME_HZ = 12.0
+TRACK_HZ = 10.0
+#: Subtitle auto-expire TTL per docs/04 (spec example: 4500 ms).
+SUBTITLE_TTL_MS = 4500
+
+
+@dataclass
+class Session:
+    """Pipeline state shared by the WS hub and background tasks."""
+
+    bridge: BizHawkBridge
+    translator: Translator | None
+    tracker: WindowTracker
+    cache_path: str = "profiles/translations.db"
+    frame_hz: float = FRAME_HZ
+    track_hz: float = TRACK_HZ
+
+    gate: StabilityGate | None = None
+    roi: Roi | NormalizedRoi | None = None
+    glossary: dict[str, str] = field(default_factory=dict)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    rom_name: str | None = None
+    rom_hash: str | None = None
+    frame_w: int = 256
+    frame_h: int = 224
+    stt_enabled: bool = False
+    subtitle_ttl_ms: int = SUBTITLE_TTL_MS
+    #: Injectable (capture, pipeline) factory for offline tests; None = real WASAPI STT.
+    stt_factory: Callable[[], tuple[Any, Any]] | None = None
+    ocr_enabled: bool = True
+    ocr_filter: str = "none"  # none | white | yellow
+    custom_prompt: str = ""
+    mode: str = "vision"
+    active_hook: MemoryHook | None = None
+    _last_mem_text: str | None = None
+    llm_client: Any = None
+    llm_cfg: LLMConfig | None = None
+    on_shutdown: Callable[[], None] | None = None
+    clients: set[WebSocket] = field(default_factory=set)
+    _tasks: list[asyncio.Task[None]] = field(default_factory=list)
+    _hook_task: asyncio.Task[None] | None = None
+    _hook_advance: asyncio.Event | None = None
+    _stt_task: asyncio.Task[None] | None = None
+    _stt_capture: Any = None
+    _last_subtitle_text: str | None = None
+    _running: bool = False
+
+    # -- lifecycle -----------------------------------------------------------
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        await self.bridge.start()
+        self.bridge.add_event_handler(self._on_bridge_event)
+        self._tasks = [
+            asyncio.create_task(self._frame_pump(), name="frame-pump"),
+            asyncio.create_task(self._window_track(), name="window-track"),
+            asyncio.create_task(self._status_watch(), name="status-watch"),
+        ]
+
+    async def stop(self) -> None:
+        self._running = False
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+                logger.debug("task %s ended: %s", t.get_name(), exc)
+        self._tasks = []
+        if self._hook_task is not None and not self._hook_task.done():
+            self._hook_task.cancel()
+            try:
+                await self._hook_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._hook_task = None
+        await self._stop_stt()
+        for ws in list(self.clients):
+            try:
+                await ws.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("client close failed: %s", exc)
+        self.clients.clear()
+        await self.bridge.stop()
+
+    # -- broadcast -------------------------------------------------------------
+
+    async def broadcast(self, msg: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_json(msg)
+            except Exception:  # noqa: BLE001
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
+    async def send_status(self) -> None:
+        await self.broadcast(
+            {
+                "type": "status",
+                "bridge_connected": self.bridge.connected,
+                "rom_name": self.rom_name,
+                "rom_hash": self.rom_hash,
+                "frame_w": self.frame_w,
+                "frame_h": self.frame_h,
+                "mode": self.mode,
+                "stt_enabled": self.stt_enabled,
+                "ocr_enabled": self.ocr_enabled,
+                "ocr_filter": self.ocr_filter,
+                "custom_prompt": self.custom_prompt,
+            }
+        )
+
+    # -- bridge events -----------------------------------------------------------
+
+    async def _on_bridge_event(self, msg: dict[str, Any]) -> None:
+        ev = msg.get("event")
+        if ev == "rom_loaded":
+            self.rom_name = msg.get("name")
+            self.rom_hash = msg.get("hash")
+            self.frame_w = int(msg.get("width") or self.frame_w)
+            self.frame_h = int(msg.get("height") or self.frame_h)
+            self.active_hook = None
+            self._last_mem_text = None
+            self.mode = "vision"
+            if self.gate is not None:
+                self.gate.reset()
+            await self.send_status()
+            asyncio.create_task(self._load_rom_profile(), name="load-profile")
+        elif ev == "memory_changed":
+            await self._handle_memory_changed(msg)
+
+    async def _load_rom_profile(self) -> None:
+        if not self.rom_hash:
+            return
+        store = ProfileStore(Path("profiles"))
+        profile_path = store.path(self.rom_hash)
+        if not profile_path.exists():
+            return
+        profile = store.load(self.rom_hash)
+        if isinstance(profile.get("glossary"), dict):
+            self.glossary.update(
+                {str(k): str(v) for k, v in profile["glossary"].items()}
+            )
+        roi_data = profile.get("vision_roi")
+        if isinstance(roi_data, dict) and all(k in roi_data for k in ("x", "y", "w", "h")):
+            self._set_roi(roi_data)
+        if profile.get("ocr_filter") in ("none", "white", "yellow"):
+            self.ocr_filter = str(profile["ocr_filter"])
+        if isinstance(profile.get("custom_prompt"), str):
+            self.custom_prompt = profile["custom_prompt"]
+        hook_data = profile.get("memory_hook")
+        if isinstance(hook_data, dict) and hook_data.get("enabled"):
+            try:
+                hook = MemoryHook.from_profile(hook_data)
+            except (KeyError, TypeError, ValueError):
+                logger.warning("invalid memory_hook in profile %s", profile_path)
+                return
+            resp = await self.bridge.request(
+                "set_watches",
+                interval_frames=6,
+                stabilize_frames=3,
+                watches=[
+                    {
+                        "id": "dialogue",
+                        "domain": hook.domain,
+                        "addr": hook.addr,
+                        "length": hook.length,
+                    }
+                ],
+                timeout=5.0,
+            )
+            if resp.get("ok"):
+                self.active_hook = hook
+                self.mode = "memory_hook"
+                self.ocr_enabled = False
+                logger.info(
+                    "auto-loaded hook from %s: %s:%d+%d",
+                    profile_path.name,
+                    hook.domain,
+                    hook.addr,
+                    hook.length,
+                )
+                await self.send_status()
+            else:
+                logger.warning("failed to activate saved hook: %s", resp.get("error"))
+
+    def _decode_hook_bytes(self, raw: bytes) -> str:
+        hook = self.active_hook
+        if hook is None:
+            return ""
+        # Trim at first configured end byte if present.
+        if hook.end_bytes:
+            end_set = set(hook.end_bytes)
+            for idx, b in enumerate(raw):
+                if b in end_set:
+                    raw = raw[:idx]
+                    break
+        if hook.encoding == "tile16" and hook.tbl_path:
+            tbl = Tbl.from_file(
+                hook.tbl_path,
+                control=hook.control_bytes,
+                end_bytes=hook.end_bytes,
+            )
+            return tbl.decode_tile16(raw).strip()
+        if hook.encoding == "custom_tbl" and hook.tbl_path:
+            tbl = Tbl.from_file(
+                hook.tbl_path,
+                control=hook.control_bytes,
+                end_bytes=hook.end_bytes,
+            )
+            return tbl.decode(raw).strip()
+        enc = "cp932" if hook.encoding == "shift_jis" else hook.encoding
+        return raw.decode(enc, errors="ignore").strip()
+
+    async def _handle_memory_changed(self, msg: dict[str, Any]) -> None:
+        if self.mode != "memory_hook" or self.active_hook is None or self.translator is None:
+            return
+        b64 = msg.get("bytes_b64")
+        if not isinstance(b64, str) or not b64:
+            return
+        try:
+            raw = base64.b64decode(b64)
+            text = self._decode_hook_bytes(raw)
+        except Exception:  # noqa: BLE001
+            logger.exception("failed to decode memory_changed payload")
+            return
+        if not text or text == self._last_mem_text:
+            return
+        self._last_mem_text = text
+        t0 = time.perf_counter()
+        rom_hash = self.rom_hash or "unknown"
+        cached = False
+        speaker: str | None = None
+        if self.translator._cache is not None:
+            hit = await asyncio.to_thread(self.translator._cache.get, rom_hash, text)
+            if hit is not None:
+                translation, speaker = hit
+                cached = True
+        if not cached:
+            try:
+                translation, speaker = await self.translator.translate(
+                    text, glossary=self.glossary, custom_prompt=self.custom_prompt
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("memory_hook translation failed")
+                return
+            if self.translator._cache is not None:
+                await asyncio.to_thread(
+                    self.translator._cache.put, rom_hash, text, translation, speaker
+                )
+            self.translator._history.append(translation)
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        entry = {
+            "type": "translation",
+            "source": "memory_hook",
+            "speaker": speaker,
+            "original": text,
+            "translated": translation,
+            "latency_ms": latency_ms,
+            "cached": cached,
+        }
+        self.history.append(entry)
+        await self.broadcast(entry)
+
+    async def _status_watch(self) -> None:
+        last: bool | None = None
+        while self._running:
+            cur = self.bridge.connected
+            if cur != last:
+                last = cur
+                await self.send_status()
+            await asyncio.sleep(0.25)
+
+    # -- frame pump ---------------------------------------------------------------
+
+    async def _capture(self) -> Image.Image | None:
+        try:
+            resp = await self.bridge.request("capture_frame", timeout=2.0)
+        except BridgeError as exc:
+            # Expected when BizHawk is paused (Lua loop stops advancing).
+            logger.debug("capture_frame skipped: %s", exc)
+            return None
+        if not resp.get("ok"):
+            logger.warning("capture_frame failed: %s", resp.get("error"))
+            return None
+        return load_frame(resp["data"]["path"])
+
+    async def _frame_pump(self) -> None:
+        interval = 1.0 / self.frame_hz
+        while self._running:
+            hooking = self._hook_task is not None and not self._hook_task.done()
+            if self.bridge.connected and self.gate is not None and self.ocr_enabled and not hooking:
+                img = await self._capture()
+                if img is not None:
+                    ev = self.gate.feed(img)
+                    if ev is not None:
+                        await self._handle_frame_ready(ev)
+            await asyncio.sleep(interval)
+
+    async def _handle_frame_ready(self, ev: FrameReady) -> None:
+        if self.translator is None:
+            return
+        if self.rom_hash is None:
+            resp = await self.bridge.request("get_rom_info", timeout=2.0)
+            if resp.get("ok"):
+                d = resp["data"]
+                self.rom_name = d.get("name")
+                self.rom_hash = d.get("hash") or "unknown"
+                self.frame_w = int(d.get("width") or self.frame_w)
+                self.frame_h = int(d.get("height") or self.frame_h)
+            else:
+                logger.warning("skipping translation: rom_hash unknown")
+                return
+        t0 = time.perf_counter()
+        ocr_img = ev.image
+        logger.info(
+            "OCR sending frame (filter=%s, %dx%d) to LLM",
+            self.ocr_filter,
+            ocr_img.width,
+            ocr_img.height,
+        )
+        try:
+            tr = await self.translator.process(
+                ocr_img,
+                rom_hash=self.rom_hash,
+                glossary=self.glossary,
+                custom_prompt=self.custom_prompt,
+            )
+        except Exception:  # keep the pump alive
+            logger.exception("translation failed")
+            return
+        if tr is None:
+            logger.info("OCR returned empty text (skipped)")
+            return
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        entry = {
+            "type": "translation",
+            "source": "vision",
+            "speaker": tr.speaker,
+            "original": tr.source_text,
+            "translated": tr.translation,
+            "latency_ms": latency_ms,
+            "cached": tr.cached,
+        }
+        self.history.append(entry)
+        await self.broadcast(entry)
+
+    # -- window tracking ----------------------------------------------------------
+
+    async def _window_track(self) -> None:
+        interval = 1.0 / self.track_hz
+        while self._running:
+            rect, changed = self.tracker.poll()
+            if changed and rect is not None:
+                await self.broadcast(
+                    {
+                        "type": "window_rect",
+                        "x": rect.x,
+                        "y": rect.y,
+                        "w": rect.w,
+                        "h": rect.h,
+                    }
+                )
+            await asyncio.sleep(interval)
+
+    # -- overlay commands -----------------------------------------------------------
+
+    async def handle_command(self, msg: dict[str, Any]) -> None:
+        ctype = msg.get("type")
+        if ctype == "set_roi":
+            self._set_roi(msg)
+        elif ctype == "trigger_ocr":
+            await self._trigger_ocr()
+        elif ctype == "update_glossary":
+            term, tr = msg.get("term"), msg.get("translation")
+            if isinstance(term, str) and isinstance(tr, str):
+                self.glossary[term] = tr
+        elif ctype == "toggle_stt":
+            enabled = bool(msg.get("enabled"))
+            if enabled != self.stt_enabled:
+                self.stt_enabled = enabled
+                if enabled:
+                    await self._start_stt()
+                else:
+                    await self._stop_stt()
+            await self.send_status()
+        elif ctype == "toggle_ocr":
+            self.ocr_enabled = bool(msg.get("enabled"))
+            if self.ocr_enabled:
+                self.mode = "vision"
+            elif self.active_hook is not None:
+                self.mode = "memory_hook"
+            logger.info("toggle_ocr: enabled=%s mode=%s", self.ocr_enabled, self.mode)
+            await self.send_status()
+        elif ctype == "set_mode":
+            m = msg.get("mode")
+            if m in ("vision", "memory_hook"):
+                self.mode = m
+                if m == "vision":
+                    self.ocr_enabled = True
+                await self.send_status()
+        elif ctype == "set_ocr_filter":
+            mode = msg.get("mode")
+            if mode in ("none", "white", "yellow"):
+                self.ocr_filter = mode
+                if self.gate is not None:
+                    self.gate.set_filter(mode)
+                if self.rom_hash:
+                    store = ProfileStore(Path("profiles"))
+                    prof = store.load(self.rom_hash)
+                    prof["ocr_filter"] = mode
+                    store.save(self.rom_hash, prof)
+                await self.send_status()
+        elif ctype == "preview_ocr":
+            await self._preview_ocr()
+        elif ctype == "set_custom_prompt":
+            prompt = msg.get("prompt")
+            if isinstance(prompt, str):
+                self.custom_prompt = prompt.strip()
+                if self.rom_hash:
+                    store = ProfileStore(Path("profiles"))
+                    prof = store.load(self.rom_hash)
+                    prof["custom_prompt"] = self.custom_prompt
+                    store.save(self.rom_hash, prof)
+                await self.send_status()
+        elif ctype == "start_auto_hook":
+            await self._start_auto_hook()
+        elif ctype == "hook_next_step":
+            if self._hook_advance is not None:
+                self._hook_advance.set()
+        elif ctype == "shutdown":
+            await self.request_shutdown()
+        else:
+            logger.warning("unknown overlay command: %r", ctype)
+
+    async def request_shutdown(self) -> None:
+        """Broadcast shutdown to overlays, stop session, and signal exit."""
+        logger.info("shutdown requested")
+        await self.broadcast({"type": "shutdown"})
+        await self.stop()
+        if self.on_shutdown is not None:
+            self.on_shutdown()
+
+    def _set_roi(self, msg: dict[str, Any]) -> None:
+        vals = [msg.get(k) for k in ("x", "y", "w", "h")]
+        if not all(isinstance(v, (int, float)) for v in vals):
+            logger.warning("set_roi with bad values: %r", msg)
+            return
+        x, y, w, h = (float(v) for v in vals)  # type: ignore[misc]
+        if max(x, y, w, h) <= 1.0:
+            roi: Roi | NormalizedRoi = NormalizedRoi(x=x, y=y, w=w, h=h)
+        else:
+            roi = Roi(x=int(x), y=int(y), w=int(w), h=int(h))
+            try:
+                roi.validate(self.frame_w, self.frame_h)
+            except ValueError as exc:
+                logger.warning("set_roi rejected: %s", exc)
+                return
+        self.roi = roi
+        self.gate = StabilityGate(roi, text_filter=self.ocr_filter)
+        logger.info("ROI set: %r (filter=%s)", roi, self.ocr_filter)
+
+    # -- auto-hook (Task 2.3) -------------------------------------------------
+
+    async def _start_auto_hook(self) -> None:
+        if self._hook_task is not None and not self._hook_task.done():
+            await self.broadcast({"type": "auto_hook", "stage": "already_running"})
+            return
+        if self.rom_hash is None:
+            await self.broadcast(
+                {"type": "auto_hook", "stage": "error", "error": "no ROM loaded"}
+            )
+            return
+        self._hook_task = asyncio.create_task(self._run_auto_hook(), name="auto-hook")
+
+    async def _run_auto_hook(self) -> None:
+        if self.llm_client is None or self.llm_cfg is None:
+            await self.broadcast(
+                {"type": "auto_hook", "stage": "error", "error": "LLM not configured"}
+            )
+            return
+        agent = AutoHookAgent(
+            self.bridge, self.llm_client, self.llm_cfg, Path("profiles"), roi=self.roi
+        )
+
+        async def on_event(ev: dict[str, Any]) -> None:
+            await self.broadcast({"type": "auto_hook", **ev})
+
+        async def wait_advance(_step: int) -> None:
+            ev = asyncio.Event()
+            self._hook_advance = ev
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=120.0)
+            except TimeoutError as exc:
+                raise AgentError("timed out waiting for next dialogue step") from exc
+            finally:
+                self._hook_advance = None
+
+        try:
+            hook = await agent.run(
+                rom_hash=self.rom_hash or "",
+                rom_name=self.rom_name,
+                on_event=on_event,
+                wait_advance=wait_advance,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("auto-hook failed")
+            await self.broadcast({"type": "auto_hook", "stage": "error", "error": str(exc)})
+            return
+        if hook is not None:
+            self.active_hook = hook
+            self._last_mem_text = None
+            self.mode = "memory_hook"
+            await self.send_status()
+            await self.broadcast(
+                {"type": "auto_hook", "stage": "done", "hook": hook.to_profile()}
+            )
+        else:
+            await self.broadcast({"type": "auto_hook", "stage": "no_hook"})
+
+    async def _preview_ocr(self) -> None:
+        if not self.bridge.connected or self.roi is None:
+            return
+        img = await self._capture()
+        if img is None:
+            return
+        crop = crop_roi(img, self.roi)
+        filtered = isolate_text(crop, self.ocr_filter)
+        await self.broadcast(
+            {
+                "type": "ocr_preview",
+                "filter": self.ocr_filter,
+                "data_url": to_data_url(filtered),
+            }
+        )
+
+    async def _trigger_ocr(self) -> None:
+        if not self.bridge.connected or self.gate is None or not self.ocr_enabled:
+            return
+        img = await self._capture()
+        if img is None:
+            return
+        ev = self.gate.feed(img)
+        if ev is None:
+            # Not stable yet: re-feed once past the debounce window.
+            await asyncio.sleep(0.25)
+            ev = self.gate.feed(img)
+        if ev is not None:
+            await self._handle_frame_ready(ev)
+
+    # -- STT subtitles (Task 3.3) ------------------------------------------------
+
+    async def _start_stt(self) -> None:
+        if self._stt_task is not None and not self._stt_task.done():
+            return
+        self._stt_task = asyncio.create_task(self._stt_loop(), name="stt")
+
+    async def _stop_stt(self) -> None:
+        task, self._stt_task = self._stt_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+                logger.debug("stt task ended: %s", exc)
+        capture, self._stt_capture = self._stt_capture, None
+        if capture is not None:
+            await asyncio.to_thread(capture.stop)
+
+    def _build_stt(self) -> tuple[Any, Any]:
+        """Return (capture, pipeline); injected factory wins for tests."""
+        if self.stt_factory is not None:
+            return self.stt_factory()
+        capture = ProcessAudioCapture(mute_others=False)
+        pipeline = SttPipeline(
+            SileroVadSegmenter(),
+            WhisperTranscriber(download_root=str(Path(".hf_cache"))),
+            glossary=self.glossary,
+        )
+        return capture, pipeline
+
+    async def _stt_loop(self) -> None:
+        capture, pipeline = self._build_stt()
+        try:
+            capture.start()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("STT capture failed to start: %s", exc)
+            self.stt_enabled = False
+            await self.send_status()
+            return
+        self._stt_capture = capture
+        logger.info("STT capture started")
+        try:
+            async for line in pipeline.run(capture.chunks()):
+                logger.info(
+                    "STT transcript (%.2fs-%.2fs): %r",
+                    line.start_s,
+                    line.end_s,
+                    line.text,
+                )
+                await self._handle_subtitle(line)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # keep the hub alive
+            logger.exception("STT pipeline failed")
+            self.stt_enabled = False
+            await self.send_status()
+        finally:
+            await asyncio.to_thread(capture.stop)
+            if self._stt_capture is capture:
+                self._stt_capture = None
+
+    async def _handle_subtitle(self, line: SubtitleLine) -> None:
+        if self.translator is None:
+            return
+        text = line.text.strip()
+        if not text or text == self._last_subtitle_text:
+            return
+        self._last_subtitle_text = text
+        t0 = time.perf_counter()
+        rom_hash = self.rom_hash or "unknown"
+        cached = False
+        translation: str | None = None
+        speaker: str | None = None
+        if self.translator._cache is not None:
+            hit = await asyncio.to_thread(self.translator._cache.get, rom_hash, text)
+            if hit is not None:
+                translation, speaker = hit
+                cached = True
+        if translation is None:
+            try:
+                translation, speaker = await self.translator.translate(
+                    text, glossary=self.glossary, custom_prompt=self.custom_prompt
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("subtitle translation failed")
+                return
+            if self.translator._cache is not None:
+                await asyncio.to_thread(
+                    self.translator._cache.put, rom_hash, text, translation, speaker
+                )
+            self.translator._history.append(translation)
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        entry = {
+            "type": "subtitle",
+            "original": text,
+            "translated": translation,
+            "ttl_ms": self.subtitle_ttl_ms,
+        }
+        self.history.append(
+            {
+                "type": "subtitle",
+                "source": "stt",
+                "original": text,
+                "translated": translation,
+                "latency_ms": latency_ms,
+                "cached": cached,
+            }
+        )
+        await self.broadcast(entry)
+
+
+def create_app(session: Session) -> FastAPI:
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await session.start()
+        try:
+            yield
+        finally:
+            await session.stop()
+
+    app = FastAPI(
+        title="Retrotranslate", docs_url=None, redoc_url=None, lifespan=lifespan
+    )
+
+    @app.post("/shutdown")
+    async def _shutdown() -> dict[str, bool]:
+        asyncio.create_task(session.request_shutdown())
+        return {"ok": True}
+
+    @app.websocket(WS_PATH)
+    async def _ws(ws: WebSocket) -> None:
+        await ws.accept()
+        session.clients.add(ws)
+        await session.send_status()
+        rect, _ = session.tracker.poll()
+        if rect is not None:
+            await ws.send_json(
+                {
+                    "type": "window_rect",
+                    "x": rect.x,
+                    "y": rect.y,
+                    "w": rect.w,
+                    "h": rect.h,
+                }
+            )
+        try:
+            while True:
+                msg = await ws.receive_json()
+                await session.handle_command(msg)
+        except Exception as exc:  # noqa: BLE001 - client went away
+            logger.debug("ws closed: %s", exc)
+        finally:
+            session.clients.discard(ws)
+
+    return app
+
+
+def _signal_exit() -> None:
+    """Trigger graceful uvicorn shutdown (falls back on Windows if needed)."""
+    try:
+        os.kill(os.getpid(), signal.SIGINT)
+    except OSError:
+        os._exit(0)
+
+
+def build_session() -> Session:
+    cfg = LLMConfig.from_env()
+    cache_dir = Path("profiles")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache = TranslationCache(cache_dir / "translations.db")
+    client = make_client(cfg)
+    translator = Translator(client, cfg, cache=cache)
+    return Session(
+        bridge=BizHawkBridge(),
+        translator=translator,
+        tracker=WindowTracker(),
+        llm_client=client,
+        llm_cfg=cfg,
+        on_shutdown=_signal_exit,
+    )
+
+
+app = create_app(build_session())

@@ -1,0 +1,11 @@
+# Zed Project Rules — Retrotranslate
+
+Always read `AGENTS.md` and the relevant specification in `docs/` (`01-architecture.md` through `05-roadmap-and-tasks.md`) before designing or writing code.
+
+Core constraints:
+- Follow the exact IPC (TCP JSON-Lines) and WebSocket schemas defined in `docs/02-bizhawk-bridge.md` and `docs/04-overlay-and-ux.md`.
+- Keep BizHawk Lua (`bridge/bizhawk_bridge.lua`) strictly non-blocking during `emu.frameadvance()`.
+- Target Python 3.11+ with `asyncio`, FastAPI, Pydantic v2, and type hints for `backend/`.
+- Route all LLM/VLM calls through an OpenAI-compatible `AsyncOpenAI` client (local Qwen4 via Ollama/LM Studio/llama.cpp).
+- Write `pytest` unit tests using mocks/fixtures so backend modules can be tested without a live BizHawk instance.
+- Work sequentially from `docs/05-roadmap-and-tasks.md` and verify tests pass after changes.

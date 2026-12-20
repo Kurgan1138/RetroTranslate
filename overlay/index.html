@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Retrotranslate Overlay</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="roi-layer" class="hidden">
+      <div id="roi-box" class="hidden"></div>
+    </div>
+
+    <div id="status-pill" class="pill">
+      <span id="status-dot">⚪</span>
+      <span id="status-mode">DISCONNECTED</span>
+      <span id="status-rom"></span>
+      <span id="status-latency"></span>
+    </div>
+
+    <div id="pills">
+      <button id="pill-history" class="pillbtn">History</button>
+      <button id="pill-hook" class="pillbtn">Hook</button>
+      <button id="pill-ocr" class="pillbtn active" title="Toggle continuous Vision OCR">OCR</button>
+      <button id="pill-filter" class="pillbtn" title="Cycle OCR text filter">Filter: Off</button>
+      <button id="pill-preview" class="pillbtn" title="Preview cropped/filtered frame">Preview</button>
+      <button id="pill-prompt" class="pillbtn" title="Optional custom translation instructions">Prompt</button>
+      <button id="pill-region" class="pillbtn">Region</button>
+      <button id="pill-stt" class="pillbtn">STT</button>
+      <button id="pill-quit" class="pillbtn" title="Quit Retrotranslate (Ctrl+Shift+Q)">Quit</button>
+    </div>
+
+    <div id="translation-box" class="hidden">
+      <span id="speaker-badge" class="hidden"></span>
+      <span id="translated-text"></span>
+    </div>
+
+    <div id="preview-box" class="hidden" title="Click to dismiss preview">
+      <div id="preview-label"></div>
+      <img id="preview-img" alt="OCR preview" />
+    </div>
+
+    <div id="subtitle-bar" class="hidden">
+      <span id="subtitle-text"></span>
+    </div>
+
+    <div id="prompt-box" class="hidden">
+      <div id="prompt-title">Translation Prompt (optional, saved per game)</div>
+      <textarea id="prompt-input" rows="3" placeholder="e.g. Keep dialogue natural and punchy. Villain speaks arrogantly; elder speaks like an old man."></textarea>
+      <div id="prompt-actions">
+        <button id="prompt-clear" class="pillbtn">Clear</button>
+        <button id="prompt-close" class="pillbtn">Close</button>
+        <button id="prompt-save" class="pillbtn active">Save</button>
+      </div>
+    </div>
+
+    <div id="history-drawer" class="hidden">
+      <div id="history-list"></div>
+    </div>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+# Local binaries, ROMs, caches, and logs
+bizhawk/
+roms/
+.hf_cache/
+tmp_frames/
+*.log
+*.db
+
+# User game profiles, .tbl dumps, and translation caches
+profiles/
+backend/profiles/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node / Electron overlay
+overlay/node_modules/

@@ -60,6 +60,7 @@ async def read_glyph_row(
     resp = await client.chat.completions.create(
         model=cfg.vision_model,
         temperature=0.0,
+        max_tokens=256,
         messages=[
             {"role": "system", "content": PROBE_SYSTEM},
             {

@@ -14,10 +14,13 @@ Retrotranslate replaces the traditional multi-app setup (memory hooker + OCR too
    - Captures crisp, unscaled dialogue regions directly from BizHawk.
    - Frame-stability gating waits for typewriter text to finish printing and tolerates blinking cursors / animated backgrounds.
    - Built-in text isolation filters (**Off / White / Yellow**) with a live **Preview** window to clean up colored text over busy or translucent boxes.
-   - Translates via a local OpenAI-compatible server with rolling dialogue context, per-game glossary, optional custom translation prompt, and SQLite caching.
-2. **Agentic Memory Hooking & `.tbl` Probing**
+   - **Auto** ROI mode detects moving dialogue boxes via text-cluster tracking, plus a manual **Translate** button (falls back to full frame if no ROI is set).
+   - Translates via a local OpenAI-compatible server with rolling dialogue context, per-game glossary, optional custom translation prompt, `max_tokens` loop protection, and SQLite caching.
+2. **Agentic Memory Hooking, `.tbl` Solver & Font Dumper**
    - Uses LLM tool-calling + deterministic RAM pre-scanning to locate dialogue buffers in emulator RAM (Shift-JIS, EUC-JP, UTF-8, or custom `.tbl`).
-   - Supports 16×16 SNES BG tilemaps (`tile16`) and includes an active prober (`backend/probe_tbl.py`) with `--merge` to map custom font sheets directly from BizHawk.
+   - Deterministic `.tbl` solver supports single-byte, 16-bit (`stride=2`), and 16×16 SNES BG tilemaps (`tile16`, `stride=4, mask=0x03FF`).
+   - Includes a **non-destructive VRAM/CHR font-sheet dumper** (`backend/dump_font.py` for `nes_2bpp`, `gb_2bpp`, `snes_2bpp`, `snes_4bpp`) with grayscale outline rendering (`--fg-min 2 --gray`) and direct VLM `.tbl` generation.
+   - Also includes an active prober (`backend/probe_tbl.py`) with `--merge` for games whose fonts can't be read straight from VRAM.
    - Saves reusable per-ROM profiles under `profiles/<rom_hash>.json` (auto-loaded on boot).
 3. **Live Audio Subtitles (No-Subtitle Cutscenes)**
    - Captures BizHawk's process audio via Windows WASAPI loopback (ignoring other apps), runs Silero VAD + `faster-whisper` (defaulting to `kotoba-tech/kotoba-whisper-v2.0-faster`), and renders live translated subtitles for voiced games.
@@ -91,16 +94,38 @@ You can also click **Quit** on the overlay or press `Ctrl+Shift+Q`.
 | **History** | Toggle the recent translation/subtitle log |
 | **Hook** | Start the guided 3-step Auto-Hook agent (`Next (2/3)` / `Next (3/3)`) |
 | **OCR** | Toggle continuous Vision OCR (handy for cutscenes that swap RAM layouts) |
+| **Translate** | Capture and translate the current frame immediately (full frame if no ROI) |
+| **Cancel** | Appears while an AI call or Auto-Hook is active; aborts it immediately |
 | **Filter** | Cycle text isolation filter (`Off` → `White` → `Yellow`) |
 | **Preview** | Show the cropped/filtered frame sent to the VLM (drag to move, click to close) |
 | **Prompt** | Edit an optional per-game translation prompt (saved to `profiles/<rom_hash>.json`) |
+| **Auto** | Auto-track moving dialogue boxes using the active text filter |
 | **Region** | Draw the dialogue-box ROI over BizHawk |
 | **STT** | Toggle live WASAPI + Whisper audio subtitles |
 | **Quit** | Gracefully shut down Retrotranslate |
 
 Both the **translation box** and **preview window** can be dragged anywhere over the emulator window and remember their position.
 
-### Active `.tbl` Prober (Optional, for custom-encoded 8/16-bit games)
+### VRAM / CHR Font-Sheet Dumper (Recommended for Static Fonts)
+
+Read raw uncompressed tile graphics straight from BizHawk (`CHR ROM` or `VRAM`) or an offline `.bin`/`.chr` dump with **zero memory poking** and **zero dialogue bleed-through**:
+
+```powershell
+# 1. Dump a crisp grayscale sheet to locate your font's tile range (e.g. SNES BG3 2bpp):
+python backend/dump_font.py --domain VRAM --format snes_2bpp --mode 16x16 `
+  --fg-min 2 --gray --start 0x680 --end 0x9EE --out font_slice.png
+
+# 2. Auto-read rows into profiles/<rom_hash>.tbl (merging with existing entries):
+python backend/dump_font.py --domain VRAM --format snes_2bpp --mode 16x16 `
+  --fg-min 2 --gray --start 0x680 --end 0x9EE --tbl-base 0x600 --read-tbl --merge
+```
+
+- Supported formats: `nes_2bpp`, `gb_2bpp`, `snes_2bpp` (BG3 text layers), `snes_4bpp`.
+- `--gray` renders outline/shadow indices below `--fg-min` as light gray so thin kanji strokes stay legible for VLMs.
+- `--tbl-base` subtracts a VRAM charbase offset so `.tbl` keys match WRAM tilemap IDs.
+- Keeps BizHawk connected until the script exits cleanly (interactive ENTER prompt, `--delay`, or `--no-prompt`).
+
+### Active `.tbl` Prober (Optional Fallback)
 
 With a dialogue box visible (unpaused) in BizHawk:
 
@@ -144,6 +169,7 @@ Retrotranslate/
 │   └── tests/              # Bridge smoke tests
 ├── backend/
 │   ├── run_hub.py          # FastAPI + WebSocket entrypoint
+│   ├── dump_font.py        # Non-destructive VRAM/CHR font-sheet dumper
 │   ├── probe_tbl.py        # Active .tbl / tile16 font-sheet prober
 │   ├── app/
 │   │   ├── main.py         # Hub orchestrator & WebSocket API

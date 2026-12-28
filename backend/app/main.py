@@ -51,8 +51,13 @@ from .vision import (
     NormalizedRoi,
     Roi,
     StabilityGate,
+    auto_upscale_factor,
     crop_roi,
+    detect_text_roi,
     isolate_text,
+    load_frame,
+    to_data_url,
+    upscale_nearest,
     load_frame,
     to_data_url,
 )
@@ -92,6 +97,8 @@ class Session:
     stt_factory: Callable[[], tuple[Any, Any]] | None = None
     ocr_enabled: bool = True
     ocr_filter: str = "none"  # none | white | yellow
+    auto_roi: bool = False
+    _last_auto_roi: Roi | None = None
     custom_prompt: str = ""
     mode: str = "vision"
     active_hook: MemoryHook | None = None
@@ -103,6 +110,7 @@ class Session:
     _tasks: list[asyncio.Task[None]] = field(default_factory=list)
     _hook_task: asyncio.Task[None] | None = None
     _hook_advance: asyncio.Event | None = None
+    _llm_task: asyncio.Task[Any] | None = None
     _stt_task: asyncio.Task[None] | None = None
     _stt_capture: Any = None
     _last_subtitle_text: str | None = None
@@ -139,6 +147,13 @@ class Session:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
         self._hook_task = None
+        if self._llm_task is not None and not self._llm_task.done():
+            self._llm_task.cancel()
+            try:
+                await self._llm_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._llm_task = None
         await self._stop_stt()
         for ws in list(self.clients):
             try:
@@ -173,7 +188,9 @@ class Session:
                 "stt_enabled": self.stt_enabled,
                 "ocr_enabled": self.ocr_enabled,
                 "ocr_filter": self.ocr_filter,
+                "auto_roi": self.auto_roi,
                 "custom_prompt": self.custom_prompt,
+                "llm_busy": self._is_llm_busy(),
             }
         )
 
@@ -279,6 +296,41 @@ class Session:
         enc = "cp932" if hook.encoding == "shift_jis" else hook.encoding
         return raw.decode(enc, errors="ignore").strip()
 
+    def _is_llm_busy(self) -> bool:
+        llm_active = self._llm_task is not None and not self._llm_task.done()
+        hook_active = self._hook_task is not None and not self._hook_task.done()
+        return llm_active or hook_active
+
+    async def _run_llm(self, coro: Any) -> tuple[bool, Any]:
+        """Run an LLM coroutine as a cancellable task; returns ``(ok, result)``."""
+        if self._llm_task is not None and not self._llm_task.done():
+            self._llm_task.cancel()
+        task: asyncio.Task[Any] = asyncio.create_task(coro, name="llm-call")
+        self._llm_task = task
+        await self.send_status()
+        try:
+            return True, await task
+        except asyncio.CancelledError:
+            logger.info("LLM call cancelled by user")
+            return False, None
+        finally:
+            if self._llm_task is task:
+                self._llm_task = None
+            await self.send_status()
+
+    async def _cancel_llm(self) -> None:
+        cancelled = False
+        if self._llm_task is not None and not self._llm_task.done():
+            self._llm_task.cancel()
+            cancelled = True
+        if self._hook_task is not None and not self._hook_task.done():
+            self._hook_task.cancel()
+            cancelled = True
+        if cancelled:
+            logger.info("cancel_llm: aborted active AI call")
+            await self.broadcast({"type": "ack", "cmd": "cancel_llm", "note": "Cancelled"})
+        await self.send_status()
+
     async def _handle_memory_changed(self, msg: dict[str, Any]) -> None:
         if self.mode != "memory_hook" or self.active_hook is None or self.translator is None:
             return
@@ -305,12 +357,17 @@ class Session:
                 cached = True
         if not cached:
             try:
-                translation, speaker = await self.translator.translate(
-                    text, glossary=self.glossary, custom_prompt=self.custom_prompt
+                ok, res = await self._run_llm(
+                    self.translator.translate(
+                        text, glossary=self.glossary, custom_prompt=self.custom_prompt
+                    )
                 )
             except Exception:  # noqa: BLE001
                 logger.exception("memory_hook translation failed")
                 return
+            if not ok or res is None:
+                return
+            translation, speaker = res
             if self.translator._cache is not None:
                 await asyncio.to_thread(
                     self.translator._cache.put, rom_hash, text, translation, speaker
@@ -356,12 +413,28 @@ class Session:
         interval = 1.0 / self.frame_hz
         while self._running:
             hooking = self._hook_task is not None and not self._hook_task.done()
-            if self.bridge.connected and self.gate is not None and self.ocr_enabled and not hooking:
+            if self.bridge.connected and self.ocr_enabled and not hooking:
                 img = await self._capture()
                 if img is not None:
-                    ev = self.gate.feed(img)
-                    if ev is not None:
-                        await self._handle_frame_ready(ev)
+                    if self.auto_roi and self.ocr_filter != "none":
+                        detected = detect_text_roi(img, self.ocr_filter)
+                        if detected is not None:
+                            prev = self._last_auto_roi
+                            moved = prev is None or (
+                                abs(detected.x - prev.x) >= 16
+                                or abs(detected.y - prev.y) >= 16
+                                or abs(detected.w - prev.w) >= 24
+                                or abs(detected.h - prev.h) >= 16
+                            )
+                            if moved or self.gate is None:
+                                self._last_auto_roi = detected
+                                self.roi = detected
+                                self.gate = StabilityGate(detected, text_filter=self.ocr_filter)
+                                logger.info("auto-ROI updated: %r", detected)
+                    if self.gate is not None:
+                        ev = self.gate.feed(img)
+                        if ev is not None:
+                            await self._handle_frame_ready(ev)
             await asyncio.sleep(interval)
 
     async def _handle_frame_ready(self, ev: FrameReady) -> None:
@@ -387,17 +460,19 @@ class Session:
             ocr_img.height,
         )
         try:
-            tr = await self.translator.process(
-                ocr_img,
-                rom_hash=self.rom_hash,
-                glossary=self.glossary,
-                custom_prompt=self.custom_prompt,
+            ok, tr = await self._run_llm(
+                self.translator.process(
+                    ocr_img,
+                    rom_hash=self.rom_hash,
+                    glossary=self.glossary,
+                    custom_prompt=self.custom_prompt,
+                )
             )
         except Exception:  # keep the pump alive
             logger.exception("translation failed")
             return
-        if tr is None:
-            logger.info("OCR returned empty text (skipped)")
+        if not ok or tr is None:
+            logger.info("OCR returned empty text or was cancelled (skipped)")
             return
         latency_ms = int((time.perf_counter() - t0) * 1000)
         entry = {
@@ -480,6 +555,13 @@ class Session:
                 await self.send_status()
         elif ctype == "preview_ocr":
             await self._preview_ocr()
+        elif ctype == "set_auto_roi":
+            self.auto_roi = bool(msg.get("enabled"))
+            self._last_auto_roi = None
+            logger.info("set_auto_roi: %s", self.auto_roi)
+            await self.send_status()
+        elif ctype == "translate_now":
+            await self._translate_now()
         elif ctype == "set_custom_prompt":
             prompt = msg.get("prompt")
             if isinstance(prompt, str):
@@ -495,6 +577,8 @@ class Session:
         elif ctype == "hook_next_step":
             if self._hook_advance is not None:
                 self._hook_advance.set()
+        elif ctype == "cancel_llm":
+            await self._cancel_llm()
         elif ctype == "shutdown":
             await self.request_shutdown()
         else:
@@ -600,6 +684,36 @@ class Session:
                 "data_url": to_data_url(filtered),
             }
         )
+
+    async def _translate_now(self) -> None:
+        """Capture one frame and translate immediately (auto-ROI, ROI, or full frame)."""
+        if not self.bridge.connected or self.translator is None:
+            return
+        img = await self._capture()
+        if img is None:
+            return
+        crop: Image.Image
+        if self.auto_roi and self.ocr_filter != "none":
+            detected = detect_text_roi(img, self.ocr_filter)
+            if detected is not None:
+                self._last_auto_roi = detected
+                self.roi = detected
+                crop = crop_roi(img, detected)
+            else:
+                crop = img
+        elif self.roi is not None:
+            crop = crop_roi(img, self.roi)
+        else:
+            crop = img
+        crop = isolate_text(crop, self.ocr_filter)
+        crop = upscale_nearest(crop, auto_upscale_factor(crop.width, crop.height))
+        ev = FrameReady(
+            hash="manual",
+            image=crop,
+            source_path=None,
+            timestamp=time.monotonic(),
+        )
+        await self._handle_frame_ready(ev)
 
     async def _trigger_ocr(self) -> None:
         if not self.bridge.connected or self.gate is None or not self.ocr_enabled:

@@ -58,7 +58,7 @@ function handle(msg) {
       renderPreview(msg);
       break;
     case "ack":
-      if (msg.cmd === "start_auto_hook") flashStatus(msg.note);
+      if (msg.cmd === "start_auto_hook" || msg.cmd === "cancel_llm") flashStatus(msg.note);
       break;
     case "auto_hook":
       handleAutoHook(msg);
@@ -108,10 +108,16 @@ function renderStatus(msg) {
   if (typeof msg.ocr_enabled === "boolean") {
     $("pill-ocr").classList.toggle("active", msg.ocr_enabled && msg.mode === "vision");
   }
+  if (typeof msg.auto_roi === "boolean") {
+    $("pill-auto").classList.toggle("active", msg.auto_roi);
+  }
   if (typeof msg.ocr_filter === "string" && FILTER_LABELS[msg.ocr_filter]) {
     ocrFilter = msg.ocr_filter;
     $("pill-filter").textContent = FILTER_LABELS[ocrFilter];
     $("pill-filter").classList.toggle("active", ocrFilter !== "none");
+  }
+  if (typeof msg.llm_busy === "boolean") {
+    $("pill-cancel").classList.toggle("hidden", !msg.llm_busy);
   }
   if (typeof msg.custom_prompt === "string") {
     $("pill-prompt").classList.toggle("active", msg.custom_prompt.trim().length > 0);
@@ -190,6 +196,15 @@ $("pills").addEventListener("click", (e) => {
 });
 
 $("pill-region").addEventListener("click", () => setSetupMode(!setupMode));
+$("pill-auto").addEventListener("click", () => {
+  const next = !$("pill-auto").classList.contains("active");
+  $("pill-auto").classList.toggle("active", next);
+  send({ type: "set_auto_roi", enabled: next });
+});
+$("pill-now").addEventListener("click", () => {
+  send({ type: "translate_now" });
+  flashStatus("Translating...");
+});
 $("pill-history").addEventListener("click", () => {
   historyDrawer.classList.toggle("hidden");
 });
@@ -204,6 +219,11 @@ $("pill-ocr").addEventListener("click", () => {
   const next = !$("pill-ocr").classList.contains("active");
   $("pill-ocr").classList.toggle("active", next);
   send({ type: "toggle_ocr", enabled: next });
+});
+$("pill-cancel").addEventListener("click", () => {
+  send({ type: "cancel_llm" });
+  $("pill-cancel").classList.add("hidden");
+  flashStatus("Cancelling...");
 });
 $("pill-filter").addEventListener("click", () => {
   const next = FILTER_MODES[(FILTER_MODES.indexOf(ocrFilter) + 1) % FILTER_MODES.length];

@@ -84,3 +84,39 @@ def test_solve_bijection_nfd_dakuten_split():
     assert hits[0].addr == 0x200
     assert hits[0].form == "nfd"
     assert "\u3099" in hits[0].mapping.values()
+
+
+def test_solve_bijection_snes_tile16_with_attr_bits():
+    """SNES 16x16 BG tilemaps store 4-byte-strided uint16 words (tile ID & 0x03FF)."""
+    import struct
+
+    texts = [
+        "だいじょうぶかい",
+        "みんなはどこへい",
+        "しまったんだ！？",
+    ]
+    chars = sorted({c for t in texts for c in t})
+    c2t = {c: 0x080 + i * 2 for i, c in enumerate(chars)}
+    attr = 0x2400  # palette 1 + priority 1 bits
+    base = bytearray(4096)
+    snaps: list[bytes] = []
+    for t in texts:
+        buf = bytearray(base)
+        for idx, ch in enumerate(t):
+            tid = c2t[ch]
+            off = 0x480 + idx * 4
+            struct.pack_into("<H", buf, off, attr | tid)
+            struct.pack_into("<H", buf, off + 2, attr | (tid + 1))
+        snaps.append(bytes(buf))
+    regions = diff_chain(snaps, gap=4)
+
+    hits = solve_bijection(snaps, texts, regions=regions, stride=4, mask=0x03FF)
+    assert hits
+    top = hits[0]
+    assert top.addr == 0x480
+    assert top.stride == 4
+    assert top.mask == 0x03FF
+    assert Tbl(top.mapping).decode_tile16(
+        snaps[0][top.addr : top.addr + len(texts[0]) * 4]
+    ) == texts[0]
+

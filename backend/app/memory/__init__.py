@@ -22,6 +22,15 @@ from .solver import (
     solve_bijection,
 )
 from .tbl import Tbl, parse_escape, parse_tbl
+from .tiles import (
+    TILE_BYTES,
+    decode_tile_gb_2bpp,
+    decode_tile_nes_2bpp,
+    decode_tile_snes_4bpp,
+    decode_tiles,
+    render_tile_row,
+    render_tile_sheet,
+)
 
 __all__ = [
     "AgentError",
@@ -34,8 +43,13 @@ __all__ = [
     "TextHit",
     "TOOLS",
     "Tbl",
+    "TILE_BYTES",
     "char_pattern",
     "clean_line",
+    "decode_tile_gb_2bpp",
+    "decode_tile_nes_2bpp",
+    "decode_tile_snes_4bpp",
+    "decode_tiles",
     "diff_chain",
     "diff_regions",
     "encode_text",
@@ -43,6 +57,8 @@ __all__ = [
     "match_lengths",
     "parse_escape",
     "parse_tbl",
+    "render_tile_row",
+    "render_tile_sheet",
     "scan",
     "scan_all",
     "scan_encoding",

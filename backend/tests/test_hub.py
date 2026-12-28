@@ -359,3 +359,36 @@ def test_shutdown_command_stops_session_and_notifies_overlay():
         assert not sess._running
 
     asyncio.run(run())
+
+
+def test_cancel_llm_aborts_inflight_call():
+    async def run():
+        sess = make_session()
+        ws = FakeWS()
+        sess.clients.add(ws)
+        started = asyncio.Event()
+        cancelled = False
+
+        async def hang():
+            nonlocal cancelled
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        runner = asyncio.create_task(sess._run_llm(hang()))
+        await started.wait()
+        assert sess._is_llm_busy() is True
+
+        await sess.handle_command({"type": "cancel_llm"})
+        ok, res = await runner
+        assert ok is False and res is None
+        assert cancelled is True
+        assert sess._is_llm_busy() is False
+        assert any(m.get("type") == "ack" and m.get("cmd") == "cancel_llm" for m in ws.msgs)
+        assert any(m.get("type") == "status" and m.get("llm_busy") is True for m in ws.msgs)
+        assert ws.msgs[-1]["type"] == "status" and ws.msgs[-1]["llm_busy"] is False
+
+    asyncio.run(run())

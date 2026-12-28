@@ -3,6 +3,7 @@ bizhawk/
 roms/
 .hf_cache/
 tmp_frames/
+/*.png
 *.log
 *.db
 

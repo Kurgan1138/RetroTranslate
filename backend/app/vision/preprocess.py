@@ -169,6 +169,76 @@ def encode_png_b64(img: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _find_spans(mask_1d: np.ndarray, *, min_count: int, max_gap: int) -> list[tuple[int, int]]:
+    """Return inclusive-exclusive ``(start, end)`` spans bridging gaps <= *max_gap*."""
+    active = np.flatnonzero(mask_1d >= min_count)
+    if active.size == 0:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = int(active[0])
+    prev = start
+    for idx in active[1:]:
+        cur = int(idx)
+        if cur - prev - 1 > max_gap:
+            spans.append((start, prev + 1))
+            start = cur
+        prev = cur
+    spans.append((start, prev + 1))
+    return spans
+
+
+def detect_text_roi(
+    img: Image.Image,
+    mode: str = "white",
+    *,
+    row_gap: int = 10,
+    col_gap: int = 18,
+    min_row_pixels: int = 4,
+    min_w: int = 24,
+    min_h: int = 10,
+    pad: int = 6,
+) -> Roi | None:
+    """Locate the most prominent dialogue-text cluster using *mode* isolation.
+
+    Returns a padded :class:`Roi` in frame pixels, or ``None`` when *mode* is
+    ``"none"`` or no dialogue-sized text cluster is visible.
+    """
+    if mode == "none":
+        return None
+    text_img = isolate_text(img, mode, invert=False)
+    mask = np.asarray(text_img.convert("L")) > 127
+    h, w = mask.shape
+    row_counts = mask.sum(axis=1)
+    row_spans = _find_spans(row_counts, min_count=min_row_pixels, max_gap=row_gap)
+
+    best_score = 0
+    best_box: tuple[int, int, int, int] | None = None
+    for y0, y1 in row_spans:
+        sub = mask[y0:y1, :]
+        col_counts = sub.sum(axis=0)
+        for x0, x1 in _find_spans(col_counts, min_count=1, max_gap=col_gap):
+            bw = x1 - x0
+            bh = y1 - y0
+            if bw < min_w or bh < min_h:
+                continue
+            if bw * bh > int(w * h * 0.92):
+                continue
+            # Prefer clusters with the most foreground text pixels.
+            score = int(sub[:, x0:x1].sum())
+            if score > best_score:
+                best_score = score
+                best_box = (x0, y0, x1, y1)
+
+    if best_box is None or best_score < min_w:
+        return None
+    x0, y0, x1, y1 = best_box
+    px = max(0, x0 - pad)
+    py = max(0, y0 - pad)
+    pw = min(w - px, (x1 - x0) + 2 * pad)
+    ph = min(h - py, (y1 - y0) + 2 * pad)
+    return Roi(x=px, y=py, w=pw, h=ph)
+
+
 def to_data_url(img: Image.Image) -> str:
     """Base64 PNG data URL suitable for OpenAI-compatible vision messages."""
     return f"data:image/png;base64,{encode_png_b64(img)}"

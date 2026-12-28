@@ -120,6 +120,7 @@ class Translator:
             model=self._cfg.vision_model,
             messages=messages,
             temperature=0.1,
+            max_tokens=512,
             extra_body=self._cfg.extra_body or None,
         )
         obj = extract_json(resp.choices[0].message.content)
@@ -154,6 +155,7 @@ class Translator:
             model=self._cfg.text_model,
             messages=messages,
             temperature=0.1,
+            max_tokens=512,
             extra_body=self._cfg.extra_body or None,
         )
         obj = extract_json(resp.choices[0].message.content)

@@ -49,7 +49,7 @@ STEPS = 3
 #: Hex-dump cap per snapshot for ``inspect_bytes``.
 INSPECT_MAX_BYTES = 512
 
-VALID_ENCODINGS = ("ascii", "shift_jis", "utf-8", "custom_tbl")
+VALID_ENCODINGS = ("ascii", "shift_jis", "utf-8", "custom_tbl", "tile16")
 
 
 #: Domains that are ROM, registers, or non-RAM pseudo-domains.
@@ -254,8 +254,10 @@ SYSTEM_PROMPT = (
     "Shift-JIS/CP932/EUC-JP/ASCII/UTF-8 has already been included in the prompt "
     "if any matches were found. If pre-scan hits exist, go straight to "
     "inspect_bytes and register_hook. Do NOT repeatedly double `gap` in "
-    "diff_changed_regions. Prefer standard encodings; only use custom_tbl with "
-    "a full mappings list when the bytes are not valid Shift-JIS/EUC-JP/ASCII/UTF-8."
+    "diff_changed_regions. Prefer standard encodings; only use custom_tbl or "
+    "tile16 (for 16x16 SNES "
+    "BG tilemaps, 4-byte glyph stride masked with 0x03FF) with a full mappings "
+    "list when the bytes are not valid Shift-JIS/EUC-JP/ASCII/UTF-8."
 )
 
 _PROBE_SPLIT = re.compile(r"[\s：:―—・…、。「」『』！？!?.,\"'()（）]+")
@@ -609,26 +611,40 @@ class AutoHookAgent:
         """Deterministic .tbl solver over changed RAM regions (no LLM needed).
 
         Runs only when standard encodings (Shift-JIS/EUC-JP/ASCII/UTF-8) found
-        zero hits. Tries cross-snapshot bijection matching first (handles
-        arbitrary scrambled tables + NFC/NFD dakuten), then relative-offset
-        search (handles sequential ASCII/kana tables with block extrapolation).
+        zero hits. Tries single-byte (``stride=1``), SNES 16x16 BG tilemaps
+        (``stride=4, mask=0x03FF``), and 16-bit tilemaps
+        (``stride=2, mask=0x03FF``).
         """
         results: list[dict[str, Any]] = []
+        layouts = ((1, 0xFF), (4, 0x03FF), (2, 0x03FF))
         for domain, snaps in self._snaps.items():
             if len(snaps) < 2 or not self._texts:
                 continue
             regions = diff_chain(snaps, gap=4)
-            for m in solve_bijection(snaps, self._texts, regions=regions, max_matches=3):
-                results.append(m.to_prompt_dict(domain))
-                if len(results) >= max_matches:
-                    return results
-            if len(results) < max_matches:
-                for m in find_relative_matches(
-                    snaps[0], self._texts[0], regions=regions, max_matches=2
+            for stride, mask in layouts:
+                for m in solve_bijection(
+                    snaps,
+                    self._texts,
+                    regions=regions,
+                    max_matches=3,
+                    stride=stride,
+                    mask=mask,
                 ):
                     results.append(m.to_prompt_dict(domain))
                     if len(results) >= max_matches:
                         return results
+                if len(results) < max_matches:
+                    for m in find_relative_matches(
+                        snaps[0],
+                        self._texts[0],
+                        regions=regions,
+                        max_matches=2,
+                        stride=stride,
+                        mask=mask,
+                    ):
+                        results.append(m.to_prompt_dict(domain))
+                        if len(results) >= max_matches:
+                            return results
         return results
 
     async def run(

@@ -51,6 +51,10 @@ body {
 .pillbtn.active {
   background: rgba(40, 120, 60, 0.9);
 }
+.pillbtn.danger {
+  background: rgba(170, 45, 45, 0.92);
+  border-color: rgba(255, 160, 160, 0.6);
+}
 
 /* Translation box (bottom) */
 #translation-box {

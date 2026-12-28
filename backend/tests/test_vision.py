@@ -292,3 +292,34 @@ def test_blinking_cursor_does_not_reset_debounce():
     assert g.feed(frame_with_blink(False), now=0.50) is None
     assert g.feed(frame_with_blink(True), now=0.70) is None
     assert len(events) == 1
+
+
+def test_detect_text_roi_tracks_top_and_middle_boxes():
+    from app.vision import detect_text_roi
+
+    # Empty dark frame -> None
+    empty = Image.new("RGB", (256, 224), (20, 20, 40))
+    assert detect_text_roi(empty, "white") is None
+    assert detect_text_roi(empty, "none") is None
+
+    # Dialogue box near top of screen (white glyphs on dark box)
+    top_img = empty.copy()
+    d = ImageDraw.Draw(top_img)
+    for row in (24, 38):
+        for col in range(20, 200, 14):
+            d.rectangle((col, row, col + 9, row + 9), fill=(250, 250, 250))
+    top_roi = detect_text_roi(top_img, "white")
+    assert top_roi is not None
+    assert top_roi.y < 30 and top_roi.y + top_roi.h < 70
+    assert top_roi.x < 24 and top_roi.x + top_roi.w > 190
+
+    # Big post-fight box in middle of screen (yellow glyphs)
+    mid_img = empty.copy()
+    d2 = ImageDraw.Draw(mid_img)
+    for row in (88, 104, 120):
+        for col in range(40, 220, 14):
+            d2.rectangle((col, row, col + 9, row + 9), fill=(255, 220, 40))
+    mid_roi = detect_text_roi(mid_img, "yellow")
+    assert mid_roi is not None
+    assert 75 <= mid_roi.y <= 90 and mid_roi.y + mid_roi.h >= 128
+    assert mid_roi.x < 44 and mid_roi.x + mid_roi.w > 215

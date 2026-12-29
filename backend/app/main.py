@@ -45,7 +45,14 @@ from .audio import (
 )
 from .bridge_client import BizHawkBridge, BridgeError
 from .llm import LLMConfig, TranslationCache, Translator, make_client
-from .memory import AgentError, AutoHookAgent, MemoryHook, ProfileStore, Tbl
+from .memory import (
+    AgentError,
+    AutoHookAgent,
+    MemoryHook,
+    ProfileStore,
+    Tbl,
+    decode_pc98_tvram,
+)
 from .vision import (
     FrameReady,
     NormalizedRoi,
@@ -293,6 +300,8 @@ class Session:
                 end_bytes=hook.end_bytes,
             )
             return tbl.decode(raw).strip()
+        if hook.encoding == "pc98_tvram":
+            return decode_pc98_tvram(raw).strip()
         enc = "cp932" if hook.encoding == "shift_jis" else hook.encoding
         return raw.decode(enc, errors="ignore").strip()
 

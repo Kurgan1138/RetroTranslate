@@ -49,7 +49,7 @@ STEPS = 3
 #: Hex-dump cap per snapshot for ``inspect_bytes``.
 INSPECT_MAX_BYTES = 512
 
-VALID_ENCODINGS = ("ascii", "shift_jis", "utf-8", "custom_tbl", "tile16")
+VALID_ENCODINGS = ("ascii", "shift_jis", "utf-8", "custom_tbl", "tile16", "pc98_tvram")
 
 
 #: Domains that are ROM, registers, or non-RAM pseudo-domains.
@@ -718,7 +718,12 @@ class AutoHookAgent:
             msg = resp.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None)
             if not tool_calls:
-                logger.info("agent finished without register_hook (turn %d)", turn)
+                snippet = (msg.content or "").strip().replace("\n", " ")[:300]
+                logger.info(
+                    "agent finished without register_hook (turn %d): %r",
+                    turn,
+                    snippet,
+                )
                 return None
             parsed_calls: list[tuple[Any, dict[str, Any]]] = []
             for tc in tool_calls:

@@ -13,7 +13,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 #: Encodings tried by :func:`scan_all`, in preference order.
-DEFAULT_ENCODINGS: tuple[str, ...] = ("shift_jis", "cp932", "euc_jp", "ascii", "utf-8")
+DEFAULT_ENCODINGS: tuple[str, ...] = (
+    "shift_jis",
+    "cp932",
+    "euc_jp",
+    "ascii",
+    "utf-8",
+    "pc98_tvram",
+)
 
 
 @dataclass(frozen=True)
@@ -24,12 +31,64 @@ class TextHit:
     offset: int
 
 
+def encode_pc98_tvram(text: str) -> bytes:
+    """Encode *text* into PC-98 Text VRAM format (``0xA0000-0xA1FFF``).
+
+    - ASCII / half-width ANK characters occupy 2 bytes: ``[byte, 0x00]``.
+    - Full-width JIS X 0208 characters occupy 4 bytes (left + right half cells):
+      ``[jis_hi - 0x20, jis_lo, jis_hi + 0x60, jis_lo]``.
+    """
+    out = bytearray()
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x80:
+            out.extend((cp, 0x00))
+            continue
+        if 0xFF61 <= cp <= 0xFF9F:
+            out.extend((ch.encode("cp932")[0], 0x00))
+            continue
+        enc = ch.encode("euc_jp")
+        if len(enc) != 2 or enc[0] < 0xA1 or enc[1] < 0xA1:
+            raise UnicodeEncodeError("pc98_tvram", ch, 0, 1, "not representable in JIS X 0208")
+        jis_hi = enc[0] & 0x7F
+        jis_lo = enc[1] & 0x7F
+        if jis_hi < 0x21 or jis_hi > 0x7E:
+            raise UnicodeEncodeError("pc98_tvram", ch, 0, 1, "JIS row out of range")
+        out.extend((jis_hi - 0x20, jis_lo, jis_hi + 0x60, jis_lo))
+    return bytes(out)
+
+
+def decode_pc98_tvram(data: bytes) -> str:
+    """Decode PC-98 Text VRAM cells back into Unicode text."""
+    out: list[str] = []
+    n = len(data) - (len(data) % 2)
+    for i in range(0, n, 2):
+        hi = data[i]
+        lo = data[i + 1]
+        if lo == 0x00:
+            if hi == 0x00 or hi == 0x20:
+                out.append(" ")
+            elif hi >= 0x21:
+                out.append(bytes([hi]).decode("cp932", errors="ignore"))
+        else:
+            # Skip right-half duplicate cell of a full-width kanji.
+            if hi >= 0x80:
+                continue
+            jis_hi = hi + 0x20
+            jis_lo = lo
+            if 0x21 <= jis_hi <= 0x7E and 0x21 <= jis_lo <= 0x7E:
+                out.append(bytes([jis_hi | 0x80, jis_lo | 0x80]).decode("euc_jp", errors="ignore"))
+    return "".join(out).strip()
+
+
 def encode_text(text: str, encoding: str) -> bytes:
     """Encode *text* for *encoding*, falling back Shift-JIS -> CP932.
 
     CP932 is a strict superset of Shift-JIS (it adds NEC/IBM extensions), so
     a character the ``shift_jis`` codec rejects may still encode as CP932.
     """
+    if encoding == "pc98_tvram":
+        return encode_pc98_tvram(text)
     try:
         return text.encode(encoding)
     except UnicodeEncodeError:

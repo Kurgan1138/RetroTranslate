@@ -17,7 +17,7 @@ Retrotranslate replaces the traditional multi-app setup (memory hooker + OCR too
    - **Auto** ROI mode detects moving dialogue boxes via text-cluster tracking, plus a manual **Translate** button (falls back to full frame if no ROI is set).
    - Translates via a local OpenAI-compatible server with rolling dialogue context, per-game glossary, optional custom translation prompt, `max_tokens` loop protection, and SQLite caching.
 2. **Agentic Memory Hooking, `.tbl` Solver & Font Dumper**
-   - Uses LLM tool-calling + deterministic RAM pre-scanning to locate dialogue buffers in emulator RAM (Shift-JIS, EUC-JP, UTF-8, or custom `.tbl`).
+   - Uses LLM tool-calling + deterministic RAM pre-scanning to locate dialogue buffers in emulator RAM (Shift-JIS, CP932, EUC-JP, ASCII, UTF-8, **PC-98 Text VRAM `pc98_tvram`**, or custom `.tbl`).
    - Deterministic `.tbl` solver supports single-byte, 16-bit (`stride=2`), and 16×16 SNES BG tilemaps (`tile16`, `stride=4, mask=0x03FF`).
    - Includes a **non-destructive VRAM/CHR font-sheet dumper** (`backend/dump_font.py` for `nes_2bpp`, `gb_2bpp`, `snes_2bpp`, `snes_4bpp`) with grayscale outline rendering (`--fg-min 2 --gray`) and direct VLM `.tbl` generation.
    - Also includes an active prober (`backend/probe_tbl.py`) with `--merge` for games whose fonts can't be read straight from VRAM.
@@ -182,5 +182,6 @@ Retrotranslate/
 │   └── tests/              # Unit & integration tests
 ├── overlay/                # Transparent Electron overlay app
 ├── profiles/               # User ROM profiles, .tbl files, cache (gitignored)
+├── tools/                  # Optional local utilities (gitignored)
 └── bizhawk/                # Local BizHawk install (gitignored)
 ```

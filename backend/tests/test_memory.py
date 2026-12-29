@@ -259,3 +259,21 @@ def test_tbl_from_file(tmp_path):
     p.write_text(TBL_SRC, encoding="utf-8")
     tbl = Tbl.from_file(p, end_bytes=[0x00])
     assert tbl.decode(bytes([0xC0, 0x00])) == "あ"
+
+
+def test_pc98_tvram_encode_decode_and_scan():
+    from app.memory import decode_pc98_tvram, encode_pc98_tvram
+
+    # 'あ' = JIS 0x24 0x22 -> left [0x04, 0x22], right [0x84, 0x22]
+    assert encode_pc98_tvram("あ") == bytes([0x04, 0x22, 0x84, 0x22])
+
+    line = "わたし、中居美明日。"
+    raw = encode_pc98_tvram(line)
+    assert decode_pc98_tvram(raw) == line
+
+    mixed = "PC98テスト!"
+    assert decode_pc98_tvram(encode_pc98_tvram(mixed)) == mixed
+
+    buf = b"\x00" * 128 + raw + b"\x00" * 64
+    hits = scan_all(buf, "中居美明日")
+    assert any(h.encoding == "pc98_tvram" and h.offset == 128 + len(encode_pc98_tvram("わたし、")) for h in hits)

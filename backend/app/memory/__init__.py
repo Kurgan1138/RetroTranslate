@@ -13,7 +13,16 @@ from .agent import (
     TOOLS,
 )
 from .diff import ChangedRegion, diff_chain, diff_regions, match_lengths
-from .scan import DEFAULT_ENCODINGS, TextHit, encode_text, scan, scan_all, scan_encoding
+from .scan import (
+    DEFAULT_ENCODINGS,
+    TextHit,
+    decode_pc98_tvram,
+    encode_pc98_tvram,
+    encode_text,
+    scan,
+    scan_all,
+    scan_encoding,
+)
 from .solver import (
     SolverMatch,
     char_pattern,
@@ -46,12 +55,14 @@ __all__ = [
     "TILE_BYTES",
     "char_pattern",
     "clean_line",
+    "decode_pc98_tvram",
     "decode_tile_gb_2bpp",
     "decode_tile_nes_2bpp",
     "decode_tile_snes_4bpp",
     "decode_tiles",
     "diff_chain",
     "diff_regions",
+    "encode_pc98_tvram",
     "encode_text",
     "find_relative_matches",
     "match_lengths",

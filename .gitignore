@@ -1,6 +1,7 @@
 # Local binaries, ROMs, caches, and logs
 bizhawk/
 roms/
+tools/
 .hf_cache/
 tmp_frames/
 /*.png

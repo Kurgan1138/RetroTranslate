@@ -2,6 +2,7 @@
 bizhawk/
 roms/
 tools/
+temptranslate/
 .hf_cache/
 tmp_frames/
 /*.png

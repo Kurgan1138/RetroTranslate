@@ -26,6 +26,7 @@ import contextlib
 import logging
 import os
 import signal
+import struct
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -51,6 +52,8 @@ from .memory import (
     MemoryHook,
     ProfileStore,
     Tbl,
+    decode_jis_be,
+    decode_jis_le,
     decode_pc98_tvram,
 )
 from .vision import (
@@ -110,6 +113,7 @@ class Session:
     mode: str = "vision"
     active_hook: MemoryHook | None = None
     _last_mem_text: str | None = None
+    _last_ptr_addr: int | None = None
     llm_client: Any = None
     llm_cfg: LLMConfig | None = None
     on_shutdown: Callable[[], None] | None = None
@@ -218,7 +222,9 @@ class Session:
             await self.send_status()
             asyncio.create_task(self._load_rom_profile(), name="load-profile")
         elif ev == "memory_changed":
-            await self._handle_memory_changed(msg)
+            # Run as a task so bridge_client's read loop stays free for
+            # follow-up read_memory requests (e.g. script-pointer hooks).
+            asyncio.create_task(self._handle_memory_changed(msg), name="memory-changed")
 
     async def _load_rom_profile(self) -> None:
         if not self.rom_hash:
@@ -302,6 +308,10 @@ class Session:
             return tbl.decode(raw).strip()
         if hook.encoding == "pc98_tvram":
             return decode_pc98_tvram(raw).strip()
+        if hook.encoding == "jis_le":
+            return decode_jis_le(raw).strip()
+        if hook.encoding == "jis_be":
+            return decode_jis_be(raw).strip()
         enc = "cp932" if hook.encoding == "shift_jis" else hook.encoding
         return raw.decode(enc, errors="ignore").strip()
 
@@ -348,7 +358,47 @@ class Session:
             return
         try:
             raw = base64.b64decode(b64)
-            text = self._decode_hook_bytes(raw)
+            if self.active_hook.ptr_size in (2, 4):
+                fmt = "<H" if self.active_hook.ptr_size == 2 else "<I"
+                if len(raw) < self.active_hook.ptr_size:
+                    return
+                (ptr_val,) = struct.unpack_from(fmt, raw, 0)
+                cur_addr = self.active_hook.base_offset + ptr_val
+                prev_addr = self._last_ptr_addr
+                self._last_ptr_addr = cur_addr
+                if (
+                    not self.active_hook.end_bytes
+                    and prev_addr is not None
+                    and 0 < cur_addr - prev_addr <= 512
+                ):
+                    # End-of-line pointer (e.g. Dangerous Toys RAM:0x02230C):
+                    # read the exact slice [prev_addr : cur_addr] just consumed.
+                    read_addr = prev_addr
+                    read_len = cur_addr - prev_addr
+                else:
+                    read_addr = cur_addr
+                    read_len = 512
+                resp = await self.bridge.request(
+                    "read_memory",
+                    domain=self.active_hook.domain,
+                    addr=read_addr,
+                    length=read_len,
+                    timeout=5.0,
+                )
+                if not resp.get("ok"):
+                    return
+                raw_mem = base64.b64decode(resp["data"]["bytes_b64"])
+                text = self._decode_hook_bytes(raw_mem)
+                logger.info(
+                    "pointer hook: ptr=0x%X addr=0x%X prev=%s head=%s text=%r",
+                    ptr_val,
+                    cur_addr,
+                    hex(prev_addr) if prev_addr is not None else None,
+                    raw_mem[:16].hex(),
+                    text[:80],
+                )
+            else:
+                text = self._decode_hook_bytes(raw)
         except Exception:  # noqa: BLE001
             logger.exception("failed to decode memory_changed payload")
             return

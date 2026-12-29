@@ -36,6 +36,7 @@ from ..vision.preprocess import (
     upscale_nearest,
 )
 from .diff import diff_chain, match_lengths
+from .pointer import find_script_pointer
 from .scan import DEFAULT_ENCODINGS, scan_all
 from .solver import find_relative_matches, solve_bijection
 from .tbl import Tbl
@@ -49,7 +50,7 @@ STEPS = 3
 #: Hex-dump cap per snapshot for ``inspect_bytes``.
 INSPECT_MAX_BYTES = 512
 
-VALID_ENCODINGS = ("ascii", "shift_jis", "utf-8", "custom_tbl", "tile16", "pc98_tvram")
+VALID_ENCODINGS = ("ascii", "shift_jis", "utf-8", "custom_tbl", "tile16", "pc98_tvram", "jis_le", "jis_be")
 
 
 #: Domains that are ROM, registers, or non-RAM pseudo-domains.
@@ -80,6 +81,9 @@ class MemoryHook:
     end_bytes: tuple[int, ...] = ()
     control_bytes: dict[int, str] = field(default_factory=dict)
     tbl_path: str | None = None
+    #: Indirect script-pointer hook (0 = direct text buffer; 2/4 = uint16/uint32 LE pointer).
+    ptr_size: int = 0
+    base_offset: int = 0
 
     def to_profile(self) -> dict[str, Any]:
         return {
@@ -91,6 +95,8 @@ class MemoryHook:
             "end_bytes": list(self.end_bytes),
             "control_bytes": {str(k): v for k, v in self.control_bytes.items()},
             "tbl_path": self.tbl_path,
+            "ptr_size": self.ptr_size,
+            "base_offset": self.base_offset,
         }
 
     @classmethod
@@ -103,6 +109,8 @@ class MemoryHook:
             end_bytes=tuple(int(b) for b in d.get("end_bytes", ())),
             control_bytes={int(k): str(v) for k, v in d.get("control_bytes", {}).items()},
             tbl_path=d.get("tbl_path"),
+            ptr_size=int(d.get("ptr_size", 0)),
+            base_offset=int(d.get("base_offset", 0)),
         )
 
 
@@ -473,6 +481,8 @@ class AutoHookAgent:
         end_bytes: Sequence[int] = (),
         control_bytes: dict[str, str] | None = None,
         tbl: Sequence[Sequence[Any]] | None = None,
+        ptr_size: int = 0,
+        base_offset: int = 0,
         rom_hash: str = "",
         rom_name: str | None = None,
     ) -> dict[str, Any]:
@@ -504,6 +514,8 @@ class AutoHookAgent:
             end_bytes=tuple(int(b) for b in end_bytes),
             control_bytes={int(k): str(v) for k, v in (control_bytes or {}).items()},
             tbl_path=str(tbl_path) if tbl_path else None,
+            ptr_size=int(ptr_size),
+            base_offset=int(base_offset),
         )
         profile = self._store.set_hook(rom_hash, hook)
         if rom_name:
@@ -647,6 +659,115 @@ class AutoHookAgent:
                             return results
         return results
 
+    async def _try_auto_register_prescan(
+        self,
+        prescan_hits: list[dict[str, Any]],
+        rom_hash: str,
+        rom_name: str | None,
+    ) -> MemoryHook | None:
+        """Fast path: register immediately if all steps hit one tight fixed buffer."""
+        groups: dict[tuple[str, str], dict[int, list[int]]] = {}
+        for h in prescan_hits:
+            key = (str(h["domain"]), str(h["encoding"]))
+            step = int(h["step"])
+            off = int(h["offset"])
+            groups.setdefault(key, {}).setdefault(step, []).append(off)
+        for (domain, enc), by_step in groups.items():
+            if len(by_step) < STEPS:
+                continue
+            mins = [min(offs) for offs in by_step.values()]
+            lo, hi = min(mins), max(mins)
+            if hi - lo <= 256:
+                size = self._domains.get(domain, 0)
+                length = min(512, max(1, size - lo))
+                logger.info(
+                    "auto-hook fast path: %s:%d+%d (%s) hit all %d steps",
+                    domain,
+                    lo,
+                    length,
+                    enc,
+                    STEPS,
+                )
+                res = await self.tool_register_hook(
+                    domain,
+                    lo,
+                    length,
+                    enc,
+                    end_bytes=[0],
+                    rom_hash=rom_hash,
+                    rom_name=rom_name,
+                )
+                if res.get("registered") and self._hook is not None:
+                    return self._hook
+            else:
+                logger.info(
+                    "auto-hook note: %s (%s) matched all %d steps at advancing offsets "
+                    "%d..%d (looks like a loaded script file, trying script-pointer hook)",
+                    domain,
+                    enc,
+                    STEPS,
+                    lo,
+                    hi,
+                )
+                snaps = self._snaps.get(domain, [])
+                ordered_addrs: list[int] = []
+                for s in sorted(by_step)[:STEPS]:
+                    best_start: int | None = None
+                    full_text = self._texts[s] if s < len(self._texts) else ""
+                    for h in prescan_hits:
+                        if h["domain"] != domain or h["encoding"] != enc or h["step"] != s:
+                            continue
+                        off = int(h["offset"])
+                        probe = str(h.get("probe", ""))
+                        pos = full_text.find(probe) if probe else -1
+                        if pos > 0:
+                            prefix = full_text[:pos].replace("\n", "")
+                            # Estimate bytes before probe (2B/char for CJK encodings, 1B for ASCII).
+                            step_bytes = 2 if enc in ("shift_jis", "cp932", "euc_jp", "jis_le", "jis_be") else (4 if enc == "pc98_tvram" else 1)
+                            est = max(0, off - sum(step_bytes if ord(c) >= 0x80 else 1 for c in prefix))
+                        else:
+                            est = off
+                        if best_start is None or est < best_start:
+                            best_start = est
+                    ordered_addrs.append(best_start if best_start is not None else min(by_step[s]))
+                ptrs = find_script_pointer(
+                    snaps,
+                    ordered_addrs,
+                    domain=domain,
+                    encoding=enc,
+                    max_slack=24,
+                )
+                logger.info(
+                    "auto-hook script-pointer search: addrs=%s -> %d match(es): %s",
+                    ordered_addrs,
+                    len(ptrs),
+                    [(hex(p.ptr_addr), p.ptr_size, hex(p.base_offset), p.slack) for p in ptrs],
+                )
+                if ptrs:
+                    pm = ptrs[0]
+                    logger.info(
+                        "auto-hook script pointer found: %s:0x%X (size=%d, base=0x%X, slack=%d)",
+                        pm.domain,
+                        pm.ptr_addr,
+                        pm.ptr_size,
+                        pm.base_offset,
+                        pm.slack,
+                    )
+                    res = await self.tool_register_hook(
+                        pm.domain,
+                        pm.ptr_addr,
+                        pm.ptr_size,
+                        enc,
+                        end_bytes=[0],
+                        ptr_size=pm.ptr_size,
+                        base_offset=pm.base_offset,
+                        rom_hash=rom_hash,
+                        rom_name=rom_name,
+                    )
+                    if res.get("registered") and self._hook is not None:
+                        return self._hook
+        return None
+
     async def run(
         self,
         *,
@@ -690,6 +811,11 @@ class AutoHookAgent:
         tbl_hits: list[dict[str, Any]] = []
         if prescan_hits:
             logger.info("auto-hook pre-scan found %d hit(s): %s", len(prescan_hits), prescan_hits[:8])
+            fast_hook = await self._try_auto_register_prescan(
+                prescan_hits, rom_hash, rom_name
+            )
+            if fast_hook is not None:
+                return fast_hook
         else:
             logger.info("auto-hook pre-scan found 0 standard-encoding hits; running .tbl solver")
             tbl_hits = self.prescan_tbl()

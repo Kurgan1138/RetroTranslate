@@ -20,6 +20,8 @@ DEFAULT_ENCODINGS: tuple[str, ...] = (
     "ascii",
     "utf-8",
     "pc98_tvram",
+    "jis_le",
+    "jis_be",
 )
 
 
@@ -81,6 +83,84 @@ def decode_pc98_tvram(data: bytes) -> str:
     return "".join(out).strip()
 
 
+def encode_jis_le(text: str) -> bytes:
+    """Encode *text* as little-endian JIS X 0208 (``[lo, hi]`` per glyph)."""
+    out = bytearray()
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x80:
+            out.append(cp)
+            continue
+        enc = ch.encode("euc_jp")
+        if len(enc) != 2 or enc[0] < 0xA1 or enc[1] < 0xA1:
+            raise UnicodeEncodeError("jis_le", ch, 0, 1, "not representable in JIS X 0208")
+        out.extend((enc[1] & 0x7F, enc[0] & 0x7F))
+    return bytes(out)
+
+
+def decode_jis_le(data: bytes) -> str:
+    """Decode little-endian JIS X 0208 (``[lo, hi]``) bytes into Unicode text."""
+    out: list[str] = []
+    i = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        if b == 0x00:
+            if out and out[-1] != "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if i + 1 < n:
+            lo, hi = b, data[i + 1]
+            if 0x21 <= hi <= 0x7E and 0x21 <= lo <= 0x7E:
+                out.append(bytes([hi | 0x80, lo | 0x80]).decode("euc_jp", errors="ignore"))
+                i += 2
+                continue
+        if 0x20 <= b <= 0x7E:
+            out.append(chr(b))
+        i += 1
+    return "".join(out).strip()
+
+
+def encode_jis_be(text: str) -> bytes:
+    """Encode *text* as big-endian JIS X 0208 (``[hi, lo]`` per glyph)."""
+    out = bytearray()
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x80:
+            out.append(cp)
+            continue
+        enc = ch.encode("euc_jp")
+        if len(enc) != 2 or enc[0] < 0xA1 or enc[1] < 0xA1:
+            raise UnicodeEncodeError("jis_be", ch, 0, 1, "not representable in JIS X 0208")
+        out.extend((enc[0] & 0x7F, enc[1] & 0x7F))
+    return bytes(out)
+
+
+def decode_jis_be(data: bytes) -> str:
+    """Decode big-endian JIS X 0208 (``[hi, lo]``) bytes into Unicode text."""
+    out: list[str] = []
+    i = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        if b == 0x00:
+            if out and out[-1] != "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if i + 1 < n:
+            hi, lo = b, data[i + 1]
+            if 0x21 <= hi <= 0x7E and 0x21 <= lo <= 0x7E:
+                out.append(bytes([hi | 0x80, lo | 0x80]).decode("euc_jp", errors="ignore"))
+                i += 2
+                continue
+        if 0x20 <= b <= 0x7E:
+            out.append(chr(b))
+        i += 1
+    return "".join(out).strip()
+
+
 def encode_text(text: str, encoding: str) -> bytes:
     """Encode *text* for *encoding*, falling back Shift-JIS -> CP932.
 
@@ -89,6 +169,10 @@ def encode_text(text: str, encoding: str) -> bytes:
     """
     if encoding == "pc98_tvram":
         return encode_pc98_tvram(text)
+    if encoding == "jis_le":
+        return encode_jis_le(text)
+    if encoding == "jis_be":
+        return encode_jis_be(text)
     try:
         return text.encode(encoding)
     except UnicodeEncodeError:

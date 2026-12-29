@@ -277,3 +277,22 @@ def test_pc98_tvram_encode_decode_and_scan():
     buf = b"\x00" * 128 + raw + b"\x00" * 64
     hits = scan_all(buf, "中居美明日")
     assert any(h.encoding == "pc98_tvram" and h.offset == 128 + len(encode_pc98_tvram("わたし、")) for h in hits)
+
+
+def test_jis_le_and_jis_be_encode_decode_and_scan():
+    from app.memory import decode_jis_be, decode_jis_le, encode_jis_be, encode_jis_le
+
+    # Real DT001.S header bytes for '　わたし、中居'
+    raw_dt = bytes.fromhex("21216f243f243724222166436f35")
+    assert decode_jis_le(raw_dt) == "わたし、中居"
+    assert encode_jis_le("　わたし、中居") == raw_dt
+
+    buf_le = b"\x00" * 64 + raw_dt + b"\x00" * 32
+    hits_le = scan_all(buf_le, "わたし、中居")
+    assert any(h.encoding == "jis_le" and h.offset == 66 for h in hits_le)
+
+    raw_be = encode_jis_be("中居美明日")
+    assert decode_jis_be(raw_be) == "中居美明日"
+    buf_be = b"\x00" * 40 + raw_be + b"\x00" * 16
+    hits_be = scan_all(buf_be, "中居美明日")
+    assert any(h.encoding == "jis_be" and h.offset == 40 for h in hits_be)

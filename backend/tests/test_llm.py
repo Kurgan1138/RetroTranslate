@@ -197,6 +197,15 @@ def test_cache_clear_per_rom_and_all(tmp_path):
         assert len(c) == 0
 
 
+def test_cache_normalized_fallback_matches_control_codes(tmp_path):
+    with TranslationCache(tmp_path / "cache.db") as c:
+        c.put(ROM, "v\nわたし、中居美明日。\n#", "I'm Miasu Nakai.")
+        # Exact OCR text without script control codes or newlines still hits!
+        assert c.get(ROM, "わたし、中居美明日。") == ("I'm Miasu Nakai.", None)
+        assert c.get(ROM, "わたし、\n中居美明日。") == ("I'm Miasu Nakai.", None)
+        assert c.get("OTHER", "わたし、中居美明日。") is None
+
+
 def test_context_window_trims_history():
     async def run():
         client = FakeClient(

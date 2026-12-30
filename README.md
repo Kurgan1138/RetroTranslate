@@ -140,6 +140,24 @@ python backend/probe_tbl.py --domain WRAM --addr 0x4806 --tile16 --attr 0x2000 `
 
 ---
 
+## Batch Script Translator (Optional, Pre-Populate Cache)
+
+For games where you have extracted script files and know the encoding, pre-translate entire scenes into `profiles/translations.db` with full-scene context for **0ms** cache hits during live play:
+
+```powershell
+# Preview line count without calling the LLM:
+python backend/batch_translate.py path/to/*.S --encoding jis_le --dry-run
+
+# Translate in ID-keyed batches (resumable, uses profile glossary & prompt):
+python backend/batch_translate.py path/to/*.S --rom-hash <ROM_HASH> `
+  --encoding jis_le --batch-size 8 --resume
+```
+
+- Supports `jis_le`, `jis_be`, `pc98_tvram`, `shift_jis`, `cp932`, `euc_jp`, and `utf-8` (including PowerShell wildcards).
+- `TranslationCache.get()` automatically falls back to normalized keys (ignoring whitespace/newlines and common script control markers).
+
+---
+
 ## Running Tests
 
 ```powershell
@@ -170,6 +188,7 @@ Retrotranslate/
 │   └── tests/              # Bridge smoke tests
 ├── backend/
 │   ├── run_hub.py          # FastAPI + WebSocket entrypoint
+│   ├── batch_translate.py  # Local batch script translator into SQLite cache
 │   ├── dump_font.py        # Non-destructive VRAM/CHR font-sheet dumper
 │   ├── probe_tbl.py        # Active .tbl / tile16 font-sheet prober
 │   ├── app/

@@ -8,6 +8,7 @@ LLM call. Thread-safe; async callers wrap the sync methods in
 
 from __future__ import annotations
 
+import difflib
 import re
 import sqlite3
 import threading
@@ -67,8 +68,14 @@ class TranslationCache:
             )
             self._conn.commit()
 
-    def get(self, rom_hash: str, source_text: str) -> tuple[str, str | None] | None:
-        """Return ``(translation, speaker)`` for an exact or normalized match, else None."""
+    def get(
+        self,
+        rom_hash: str,
+        source_text: str,
+        *,
+        fuzzy_threshold: float = 0.85,
+    ) -> tuple[str, str | None] | None:
+        """Return ``(translation, speaker)`` for an exact, normalized, or fuzzy match."""
         with self._lock:
             row = self._conn.execute(
                 "SELECT translation, speaker FROM translations "
@@ -86,9 +93,70 @@ class TranslationCache:
                 "ORDER BY created_at DESC LIMIT 1",
                 (rom_hash, nkey),
             ).fetchone()
-        if row is None:
-            return None
-        return row[0], row[1]
+            if row is not None:
+                return row[0], row[1]
+            if fuzzy_threshold >= 1.0 or len(nkey) < 12:
+                return None
+            lo = int(len(nkey) * 0.65)
+            hi = int(len(nkey) * 1.35) + 1
+            candidates = self._conn.execute(
+                "SELECT normalized_key, translation, speaker FROM translations "
+                "WHERE rom_hash = ? AND LENGTH(normalized_key) BETWEEN ? AND ?",
+                (rom_hash, lo, hi),
+            ).fetchall()
+        best_ratio = 0.0
+        best_val: tuple[str, str | None] | None = None
+        for cand_key, tr, sp in candidates:
+            if not cand_key:
+                continue
+            ratio = difflib.SequenceMatcher(None, nkey, cand_key).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_val = (tr, sp)
+        if best_ratio >= fuzzy_threshold:
+            return best_val
+        return None
+
+    def find_scene_entries(
+        self,
+        rom_hash: str,
+        scene_text: str,
+        *,
+        min_len: int = 8,
+    ) -> list[tuple[str, str, str | None]]:
+        """Return ordered cached entries whose normalized key appears in *scene_text*.
+
+        Matches are ordered by position in the normalized scene text. When two
+        entries overlap (e.g. a partial line inside a merged multi-line box),
+        the longer match wins so the reader steps cleanly box by box.
+        """
+        norm_scene = normalize_cache_key(scene_text)
+        if not norm_scene:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source_text, normalized_key, translation, speaker "
+                "FROM translations WHERE rom_hash = ? AND LENGTH(normalized_key) >= ?",
+                (rom_hash, min_len),
+            ).fetchall()
+        hits: list[tuple[int, int, str, str, str | None]] = []
+        for src, nkey, tr, sp in rows:
+            if not nkey:
+                continue
+            pos = norm_scene.find(nkey)
+            if pos != -1:
+                hits.append((pos, -len(nkey), src, tr, sp))
+        hits.sort(key=lambda item: (item[0], item[1]))
+        result: list[tuple[str, str, str | None]] = []
+        covered_end = -1
+        for pos, neg_len, src, tr, sp in hits:
+            end = pos - neg_len
+            if pos < covered_end and end <= covered_end:
+                continue
+            result.append((src, tr, sp))
+            if end > covered_end:
+                covered_end = end
+        return result
 
     def put(
         self, rom_hash: str, source_text: str, translation: str, speaker: str | None = None

@@ -206,6 +206,23 @@ def test_cache_normalized_fallback_matches_control_codes(tmp_path):
         assert c.get("OTHER", "わたし、中居美明日。") is None
 
 
+def test_cache_fuzzy_fallback_absorbs_minor_ocr_diffs(tmp_path):
+    with TranslationCache(tmp_path / "cache.db") as c:
+        c.put(
+            ROM,
+            "わたし、高校二年生になって「じょクラ」になっちゃったの。「じょクラ」っていうのは、女子ばっかりのクラスのコト。",
+            "When I became a second-year, I ended up in an all-girls class.",
+        )
+        # OCR read クラ->くら and コト->こと (exact & normalized miss, fuzzy >= 0.85 hits!)
+        hit = c.get(
+            ROM,
+            "わたし、高校二年生になって「じょくら」になっちゃったの。「じょくら」っていうのは、女子ばっかりのクラスのこと。",
+        )
+        assert hit == ("When I became a second-year, I ended up in an all-girls class.", None)
+        # Completely different line still misses.
+        assert c.get(ROM, "まったく関係のない別のセリフです。") is None
+
+
 def test_context_window_trims_history():
     async def run():
         client = FakeClient(
@@ -225,3 +242,20 @@ def test_context_window_trims_history():
         assert "C3" in user and "D4" in user
         assert "A1" not in user and "B2" not in user
     _run(run())
+
+
+def test_cache_find_scene_entries_orders_and_prefers_longer(tmp_path: Path):
+    db = tmp_path / "scene.db"
+    with TranslationCache(db) as c:
+        c.put(ROM, "おはよう、今日もいい天気だね。", "Good morning, nice weather today.", None)
+        # Shorter overlapping line contained inside the first full box.
+        c.put(ROM, "今日もいい天気だね。", "Nice weather today.", None)
+        c.put(ROM, "さあ、学校に行こうか。", "Come on, let's head to school.", None)
+        c.put(ROM, "別のシーンのセリフだよ。", "Line from another scene.", None)
+
+        scene = "v\nおはよう、今日もいい天気だね。\nさあ、学校に行こうか。#"
+        hits = c.find_scene_entries(ROM, scene)
+        assert [tr for _, tr, _ in hits] == [
+            "Good morning, nice weather today.",
+            "Come on, let's head to school.",
+        ]

@@ -60,12 +60,27 @@ def decode_script_bytes(raw: bytes, encoding: str) -> str:
     return raw.decode(enc, errors="ignore").replace("\x00", "\n")
 
 
-def split_lines(text: str, *, group: int = 1, min_len: int = 2) -> list[str]:
+_SENTENCE_END = ("。", "！", "？", "!", "?", "」", "』", "）", ")")
+
+
+def split_lines(
+    text: str,
+    *,
+    group: int = 1,
+    min_len: int = 2,
+    group_wrapped: bool = False,
+    wrap_width: int = 34,
+    max_group: int = 4,
+) -> list[str]:
     """Split decoded script text into non-empty dialogue entries.
 
     Strips standalone ASCII control markers (e.g. ``v``, ``!``, ``#``) and
-    trailing ``#``/``$``/``@`` box-end markers. When *group* > 1, joins
-    consecutive lines into multi-line dialogue boxes.
+    trailing ``#``/``$``/``@`` box-end markers.
+
+    * When *group_wrapped* is True, consecutive lines are merged into a single
+      entry until a line ends with sentence/quote punctuation and is shorter
+      than *wrap_width*, or *max_group* lines have been collected.
+    * Otherwise, when *group* > 1, joins every *group* consecutive lines.
     """
     raw_lines = [line.strip() for line in text.replace("\r\n", "\n").splitlines()]
     cleaned: list[str] = []
@@ -73,6 +88,18 @@ def split_lines(text: str, *, group: int = 1, min_len: int = 2) -> list[str]:
         s = line.lstrip("!v#$@ \t\u3000").rstrip("#$@ \t\u3000")
         if len(s) >= min_len:
             cleaned.append(s)
+    if group_wrapped:
+        entries: list[str] = []
+        buf: list[str] = []
+        for s in cleaned:
+            buf.append(s)
+            is_end = s.endswith(_SENTENCE_END) and len(s) < wrap_width
+            if is_end or len(buf) >= max(1, max_group):
+                entries.append("\n".join(buf))
+                buf = []
+        if buf:
+            entries.append("\n".join(buf))
+        return entries
     if group <= 1:
         return cleaned
     return [
@@ -167,7 +194,14 @@ async def run_batch(args: argparse.Namespace) -> int:
     total_lines = 0
     for path in paths:
         decoded = decode_script_bytes(path.read_bytes(), args.encoding)
-        lines = split_lines(decoded, group=args.group, min_len=args.min_len)
+        lines = split_lines(
+            decoded,
+            group=args.group,
+            min_len=args.min_len,
+            group_wrapped=getattr(args, "group_wrapped", False),
+            wrap_width=getattr(args, "wrap_width", 34),
+            max_group=getattr(args, "max_group", 4),
+        )
         if args.limit is not None:
             remaining = max(0, args.limit - total_lines)
             lines = lines[:remaining]
@@ -246,6 +280,23 @@ def main() -> int:
     parser.add_argument("--db", default="profiles/translations.db", help="SQLite cache path")
     parser.add_argument("--batch-size", type=int, default=20, help="Lines per LLM request")
     parser.add_argument("--group", type=int, default=1, help="Join N consecutive lines per cache entry")
+    parser.add_argument(
+        "--group-wrapped",
+        action="store_true",
+        help="Merge wrapped screen lines into dialogue boxes using punctuation/width heuristics",
+    )
+    parser.add_argument(
+        "--wrap-width",
+        type=int,
+        default=34,
+        help="Line width threshold for --group-wrapped (lines >= this continue wrapping)",
+    )
+    parser.add_argument(
+        "--max-group",
+        type=int,
+        default=4,
+        help="Maximum lines per merged box when --group-wrapped is enabled",
+    )
     parser.add_argument("--min-len", type=int, default=2, help="Ignore lines shorter than this")
     parser.add_argument("--limit", type=int, default=None, help="Cap total lines processed")
     parser.add_argument("--prompt", default=None, help="Override profile custom_prompt")

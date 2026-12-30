@@ -114,6 +114,9 @@ class Session:
     active_hook: MemoryHook | None = None
     _last_mem_text: str | None = None
     _last_ptr_addr: int | None = None
+    script_mode: bool = False
+    _script_entries: list[tuple[str, str, str | None]] = field(default_factory=list)
+    _script_index: int = 0
     llm_client: Any = None
     llm_cfg: LLMConfig | None = None
     on_shutdown: Callable[[], None] | None = None
@@ -202,6 +205,9 @@ class Session:
                 "auto_roi": self.auto_roi,
                 "custom_prompt": self.custom_prompt,
                 "llm_busy": self._is_llm_busy(),
+                "script_mode": self.script_mode,
+                "script_index": self._script_index,
+                "script_total": len(self._script_entries),
             }
         )
 
@@ -216,6 +222,9 @@ class Session:
             self.frame_h = int(msg.get("height") or self.frame_h)
             self.active_hook = None
             self._last_mem_text = None
+            self._last_ptr_addr = None
+            self._script_entries = []
+            self._script_index = 0
             self.mode = "vision"
             if self.gate is not None:
                 self.gate.reset()
@@ -350,6 +359,102 @@ class Session:
             await self.broadcast({"type": "ack", "cmd": "cancel_llm", "note": "Cancelled"})
         await self.send_status()
 
+    def _resolve_ptr_addr(self, raw: bytes) -> tuple[int, int] | None:
+        """Resolve ``(ptr_val, target_addr)`` from raw pointer watch bytes."""
+        hook = self.active_hook
+        if hook is None or hook.ptr_size not in (2, 4) or len(raw) < hook.ptr_size:
+            return None
+        if hook.ptr_size == 4 and hook.base_offset < 0:
+            # 16-bit x86 real-mode far pointer: [offset:u16 LE][segment:u16 LE]
+            off_val, seg_val = struct.unpack_from("<HH", raw, 0)
+            return (seg_val << 16) | off_val, (seg_val << 4) + off_val
+        fmt = "<H" if hook.ptr_size == 2 else "<I"
+        (ptr_val,) = struct.unpack_from(fmt, raw, 0)
+        return ptr_val, hook.base_offset + ptr_val
+
+    async def _broadcast_script_entry(self) -> None:
+        if not self._script_entries:
+            await self.send_status()
+            return
+        idx = max(0, min(self._script_index, len(self._script_entries) - 1))
+        self._script_index = idx
+        src, tr, sp = self._script_entries[idx]
+        entry = {
+            "type": "translation",
+            "source": "script_reader",
+            "speaker": sp,
+            "original": src,
+            "translated": tr,
+            "latency_ms": 0,
+            "cached": True,
+        }
+        self.history.append(entry)
+        await self.broadcast(entry)
+        await self.send_status()
+
+    async def _load_script_scene(self, raw_mem: bytes) -> None:
+        if self.translator is None or self.translator._cache is None:
+            return
+        scene_text = self._decode_hook_bytes(raw_mem)
+        if not scene_text:
+            return
+        rom_hash = self.rom_hash or "unknown"
+        entries = await asyncio.to_thread(
+            self.translator._cache.find_scene_entries, rom_hash, scene_text
+        )
+        logger.info(
+            "script reader: matched %d cached entries from %d-byte scene",
+            len(entries),
+            len(raw_mem),
+        )
+        if not entries:
+            await self.send_status()
+            return
+        if entries == self._script_entries:
+            return
+        self._script_entries = entries
+        self._script_index = 0
+        await self._broadcast_script_entry()
+
+    async def _sync_script_from_hook(self) -> None:
+        hook = self.active_hook
+        if hook is None or not self.bridge.connected:
+            await self.send_status()
+            return
+        if hook.ptr_size in (2, 4):
+            ptr_resp = await self.bridge.request(
+                "read_memory",
+                domain=hook.domain,
+                addr=hook.addr,
+                length=hook.ptr_size,
+                timeout=5.0,
+            )
+            if not ptr_resp.get("ok"):
+                await self.send_status()
+                return
+            resolved = self._resolve_ptr_addr(base64.b64decode(ptr_resp["data"]["bytes_b64"]))
+            if resolved is None:
+                await self.send_status()
+                return
+            _, target_addr = resolved
+            self._last_ptr_addr = target_addr
+            read_addr = target_addr
+            read_len = 4096
+        else:
+            read_addr = hook.addr
+            read_len = max(hook.length, 4096)
+        resp = await self.bridge.request(
+            "read_memory",
+            domain=hook.domain,
+            addr=read_addr,
+            length=read_len,
+            timeout=5.0,
+        )
+        if not resp.get("ok"):
+            await self.send_status()
+            return
+        await self._load_script_scene(base64.b64decode(resp["data"]["bytes_b64"]))
+
     async def _handle_memory_changed(self, msg: dict[str, Any]) -> None:
         if self.mode != "memory_hook" or self.active_hook is None or self.translator is None:
             return
@@ -359,19 +464,29 @@ class Session:
         try:
             raw = base64.b64decode(b64)
             if self.active_hook.ptr_size in (2, 4):
-                if len(raw) < self.active_hook.ptr_size:
+                resolved = self._resolve_ptr_addr(raw)
+                if resolved is None:
                     return
-                if self.active_hook.ptr_size == 4 and self.active_hook.base_offset < 0:
-                    # 16-bit x86 real-mode far pointer: [offset:u16 LE][segment:u16 LE]
-                    off_val, seg_val = struct.unpack_from("<HH", raw, 0)
-                    ptr_val = (seg_val << 16) | off_val
-                    cur_addr = (seg_val << 4) + off_val
-                else:
-                    fmt = "<H" if self.active_hook.ptr_size == 2 else "<I"
-                    (ptr_val,) = struct.unpack_from(fmt, raw, 0)
-                    cur_addr = self.active_hook.base_offset + ptr_val
+                ptr_val, cur_addr = resolved
                 prev_addr = self._last_ptr_addr
                 self._last_ptr_addr = cur_addr
+                if self.script_mode:
+                    if prev_addr == cur_addr and self._script_entries:
+                        return
+                    resp = await self.bridge.request(
+                        "read_memory",
+                        domain=self.active_hook.domain,
+                        addr=cur_addr,
+                        length=4096,
+                        timeout=5.0,
+                    )
+                    if not resp.get("ok"):
+                        return
+                    raw_mem = base64.b64decode(resp["data"]["bytes_b64"])
+                    if raw_mem[:8] == b"\x00" * 8:
+                        return
+                    await self._load_script_scene(raw_mem)
+                    return
                 if not self.active_hook.end_bytes:
                     # End-of-line / delta-slicing pointer hook (e.g. Dangerous Toys RAM:0x02230C).
                     # On initial seed, backward reset, or large transition spike, re-seed and skip
@@ -418,6 +533,9 @@ class Session:
                 text = self._decode_hook_bytes(raw)
         except Exception:  # noqa: BLE001
             logger.exception("failed to decode memory_changed payload")
+            return
+        if self.script_mode:
+            await self._load_script_scene(raw)
             return
         if not text or text == self._last_mem_text:
             return
@@ -653,6 +771,27 @@ class Session:
         elif ctype == "hook_next_step":
             if self._hook_advance is not None:
                 self._hook_advance.set()
+        elif ctype == "script_toggle":
+            enabled = bool(msg.get("enabled"))
+            self.script_mode = enabled
+            if enabled:
+                self.ocr_enabled = False
+                if self.active_hook is not None:
+                    self.mode = "memory_hook"
+                logger.info("script_mode enabled (OCR paused)")
+                await self._sync_script_from_hook()
+            else:
+                logger.info("script_mode disabled")
+                await self.send_status()
+        elif ctype == "script_step":
+            delta = msg.get("delta")
+            if isinstance(delta, int) and self._script_entries:
+                self._script_index = max(
+                    0, min(self._script_index + delta, len(self._script_entries) - 1)
+                )
+                await self._broadcast_script_entry()
+        elif ctype == "script_sync":
+            await self._sync_script_from_hook()
         elif ctype == "clear_cache":
             scope = None if msg.get("all") else self.rom_hash
             deleted = 0

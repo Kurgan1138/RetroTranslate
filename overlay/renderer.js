@@ -100,12 +100,21 @@ function handleAutoHook(msg) {
 
 function renderStatus(msg) {
   $("status-dot").textContent = msg.bridge_connected ? "🟢" : "⚪";
-  $("status-mode").textContent =
-    msg.mode === "memory_hook"
+  const scriptTotal = typeof msg.script_total === "number" ? msg.script_total : 0;
+  const scriptIdx = typeof msg.script_index === "number" ? msg.script_index : 0;
+  const scriptActive = Boolean(msg.script_mode);
+  $("status-mode").textContent = scriptActive
+    ? scriptTotal > 0
+      ? `SCRIPT ${scriptIdx + 1}/${scriptTotal}`
+      : "SCRIPT"
+    : msg.mode === "memory_hook"
       ? "MEM HOOK"
       : msg.mode === "vision"
         ? "VISION OCR"
         : "OFF";
+  $("pill-script").classList.toggle("active", scriptActive);
+  $("pill-prev").classList.toggle("hidden", !scriptActive || scriptTotal <= 0);
+  $("pill-next").classList.toggle("hidden", !scriptActive || scriptTotal <= 0);
   $("status-rom").textContent = msg.rom_name ? ` ${msg.rom_name}` : "";
   $("pill-stt").classList.toggle("active", Boolean(msg.stt_enabled));
   if (typeof msg.frame_w === "number" && msg.frame_w > 0) frameW = msg.frame_w;
@@ -219,6 +228,17 @@ $("pill-hook").addEventListener("click", () => {
   } else {
     send({ type: "start_auto_hook" });
   }
+});
+$("pill-script").addEventListener("click", () => {
+  const next = !$("pill-script").classList.contains("active");
+  $("pill-script").classList.toggle("active", next);
+  send({ type: "script_toggle", enabled: next });
+});
+$("pill-prev").addEventListener("click", () => {
+  send({ type: "script_step", delta: -1 });
+});
+$("pill-next").addEventListener("click", () => {
+  send({ type: "script_step", delta: 1 });
 });
 $("pill-ocr").addEventListener("click", () => {
   const next = !$("pill-ocr").classList.contains("active");

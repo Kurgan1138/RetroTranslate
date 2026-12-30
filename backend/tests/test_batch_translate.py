@@ -59,6 +59,36 @@ def test_decode_and_split_jis_le_lines():
     assert split_lines(text, group=2) == ["こんにちは\nお元気ですか"]
 
 
+def test_split_lines_group_wrapped():
+    # Wrapped 3-line box followed by a 1-line box, then a 5-line run capped at 4.
+    text = "\n".join(
+        [
+            "あ" * 35,
+            "い" * 36,
+            "う" * 10 + "。",
+            "え" * 12 + "！",
+            "お" * 35,
+            "か" * 35,
+            "き" * 35,
+            "く" * 35,
+            "け" * 8 + "。",
+        ]
+    )
+    grouped = split_lines(text, group_wrapped=True, wrap_width=34, max_group=4)
+    assert len(grouped) == 4
+    assert grouped[0] == "\n".join(["あ" * 35, "い" * 36, "う" * 10 + "。"])
+    assert grouped[1] == "え" * 12 + "！"
+    assert grouped[2] == "\n".join(["お" * 35, "か" * 35, "き" * 35, "く" * 35])
+    assert grouped[3] == "け" * 8 + "。"
+
+
+def test_split_lines_group_wrapped_continues_on_full_width_sentence_end():
+    text = "\n".join(["あ" * 34 + "。", "い" * 10 + "。"])
+    assert split_lines(text, group_wrapped=True, wrap_width=34, max_group=4) == [
+        "あ" * 34 + "。\n" + "い" * 10 + "。"
+    ]
+
+
 def test_translate_batch_returns_aligned_lines():
     async def run():
         client = FakeBatchClient({"translations": {"0": "Hello", "1": "How are you?"}})

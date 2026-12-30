@@ -359,20 +359,31 @@ class Session:
         try:
             raw = base64.b64decode(b64)
             if self.active_hook.ptr_size in (2, 4):
-                fmt = "<H" if self.active_hook.ptr_size == 2 else "<I"
                 if len(raw) < self.active_hook.ptr_size:
                     return
-                (ptr_val,) = struct.unpack_from(fmt, raw, 0)
-                cur_addr = self.active_hook.base_offset + ptr_val
+                if self.active_hook.ptr_size == 4 and self.active_hook.base_offset < 0:
+                    # 16-bit x86 real-mode far pointer: [offset:u16 LE][segment:u16 LE]
+                    off_val, seg_val = struct.unpack_from("<HH", raw, 0)
+                    ptr_val = (seg_val << 16) | off_val
+                    cur_addr = (seg_val << 4) + off_val
+                else:
+                    fmt = "<H" if self.active_hook.ptr_size == 2 else "<I"
+                    (ptr_val,) = struct.unpack_from(fmt, raw, 0)
+                    cur_addr = self.active_hook.base_offset + ptr_val
                 prev_addr = self._last_ptr_addr
                 self._last_ptr_addr = cur_addr
-                if (
-                    not self.active_hook.end_bytes
-                    and prev_addr is not None
-                    and 0 < cur_addr - prev_addr <= 512
-                ):
-                    # End-of-line pointer (e.g. Dangerous Toys RAM:0x02230C):
-                    # read the exact slice [prev_addr : cur_addr] just consumed.
+                if not self.active_hook.end_bytes:
+                    # End-of-line / delta-slicing pointer hook (e.g. Dangerous Toys RAM:0x02230C).
+                    # On initial seed, backward reset, or large transition spike, re-seed and skip
+                    # instead of dumping 512 bytes of stale/repeated script.
+                    if prev_addr is None or cur_addr <= prev_addr or cur_addr - prev_addr > 512:
+                        logger.info(
+                            "pointer hook: re-seeded ptr=0x%X addr=0x%X (prev=%s)",
+                            ptr_val,
+                            cur_addr,
+                            hex(prev_addr) if prev_addr is not None else None,
+                        )
+                        return
                     read_addr = prev_addr
                     read_len = cur_addr - prev_addr
                 else:
@@ -389,13 +400,19 @@ class Session:
                     return
                 raw_mem = base64.b64decode(resp["data"]["bytes_b64"])
                 text = self._decode_hook_bytes(raw_mem)
+                if not text or raw_mem[:8] == b"\x00" * 8:
+                    logger.info(
+                        "pointer hook: skipped empty/zero read ptr=0x%X addr=0x%X",
+                        ptr_val,
+                        cur_addr,
+                    )
+                    return
                 logger.info(
-                    "pointer hook: ptr=0x%X addr=0x%X prev=%s head=%s text=%r",
+                    "pointer hook: ptr=0x%X addr=0x%X prev=%s text=%s",
                     ptr_val,
                     cur_addr,
                     hex(prev_addr) if prev_addr is not None else None,
-                    raw_mem[:16].hex(),
-                    text[:80],
+                    text[:80].replace("\n", " / "),
                 )
             else:
                 text = self._decode_hook_bytes(raw)
@@ -636,6 +653,22 @@ class Session:
         elif ctype == "hook_next_step":
             if self._hook_advance is not None:
                 self._hook_advance.set()
+        elif ctype == "clear_cache":
+            scope = None if msg.get("all") else self.rom_hash
+            deleted = 0
+            if self.translator is not None and self.translator._cache is not None:
+                deleted = await asyncio.to_thread(self.translator._cache.clear, scope)
+            self._last_mem_text = None
+            if self.gate is not None:
+                self.gate.reset()
+            logger.info("clear_cache: scope=%s deleted=%d", scope or "ALL", deleted)
+            await self.broadcast(
+                {
+                    "type": "ack",
+                    "cmd": "clear_cache",
+                    "note": f"Cleared {deleted} cached",
+                }
+            )
         elif ctype == "cancel_llm":
             await self._cancel_llm()
         elif ctype == "shutdown":
@@ -707,26 +740,29 @@ class Session:
                 self._hook_advance = None
 
         try:
-            hook = await agent.run(
-                rom_hash=self.rom_hash or "",
-                rom_name=self.rom_name,
-                on_event=on_event,
-                wait_advance=wait_advance,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("auto-hook failed")
-            await self.broadcast({"type": "auto_hook", "stage": "error", "error": str(exc)})
-            return
-        if hook is not None:
-            self.active_hook = hook
-            self._last_mem_text = None
-            self.mode = "memory_hook"
+            try:
+                hook = await agent.run(
+                    rom_hash=self.rom_hash or "",
+                    rom_name=self.rom_name,
+                    on_event=on_event,
+                    wait_advance=wait_advance,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("auto-hook failed")
+                await self.broadcast({"type": "auto_hook", "stage": "error", "error": str(exc)})
+                return
+            if hook is not None:
+                self.active_hook = hook
+                self._last_mem_text = None
+                self.mode = "memory_hook"
+                await self.broadcast(
+                    {"type": "auto_hook", "stage": "done", "hook": hook.to_profile()}
+                )
+            else:
+                await self.broadcast({"type": "auto_hook", "stage": "no_hook"})
+        finally:
+            self._hook_task = None
             await self.send_status()
-            await self.broadcast(
-                {"type": "auto_hook", "stage": "done", "hook": hook.to_profile()}
-            )
-        else:
-            await self.broadcast({"type": "auto_hook", "stage": "no_hook"})
 
     async def _preview_ocr(self) -> None:
         if not self.bridge.connected or self.roi is None:

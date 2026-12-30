@@ -62,6 +62,18 @@ class TranslationCache:
             )
             self._conn.commit()
 
+    def clear(self, rom_hash: str | None = None) -> int:
+        """Delete cached translations for *rom_hash* (or all ROMs if None)."""
+        with self._lock:
+            if rom_hash is not None:
+                cur = self._conn.execute(
+                    "DELETE FROM translations WHERE rom_hash = ?", (rom_hash,)
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM translations")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def __len__(self) -> int:
         with self._lock:
             (n,) = self._conn.execute("SELECT COUNT(*) FROM translations").fetchone()

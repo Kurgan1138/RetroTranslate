@@ -58,7 +58,12 @@ function handle(msg) {
       renderPreview(msg);
       break;
     case "ack":
-      if (msg.cmd === "start_auto_hook" || msg.cmd === "cancel_llm") flashStatus(msg.note);
+      if (
+        msg.cmd === "start_auto_hook" ||
+        msg.cmd === "cancel_llm" ||
+        msg.cmd === "clear_cache"
+      )
+        flashStatus(msg.note);
       break;
     case "auto_hook":
       handleAutoHook(msg);
@@ -247,6 +252,10 @@ $("prompt-save").addEventListener("click", () => {
   $("pill-prompt").classList.toggle("active", val.length > 0);
   promptBox.classList.add("hidden");
   window.overlay.blur();
+});
+$("prompt-clear-cache").addEventListener("click", () => {
+  send({ type: "clear_cache" });
+  flashStatus("Clearing cache...");
 });
 $("prompt-clear").addEventListener("click", () => {
   promptInput.value = "";

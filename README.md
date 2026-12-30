@@ -99,7 +99,7 @@ You can also click **Quit** on the overlay or press `Ctrl+Shift+Q`.
 | **Cancel** | Appears while an AI call or Auto-Hook is active; aborts it immediately |
 | **Filter** | Cycle text isolation filter (`Off` → `White` → `Yellow`) |
 | **Preview** | Show the cropped/filtered frame sent to the VLM (drag to move, click to close) |
-| **Prompt** | Edit an optional per-game translation prompt (saved to `profiles/<rom_hash>.json`) |
+| **Prompt** | Edit an optional per-game translation prompt or click **Clear Cache** for the current game (saved to `profiles/<rom_hash>.json`) |
 | **Auto** | Auto-track moving dialogue boxes using the active text filter |
 | **Region** | Draw the dialogue-box ROI over BizHawk |
 | **STT** | Toggle live WASAPI + Whisper audio subtitles |

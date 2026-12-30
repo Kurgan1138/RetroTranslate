@@ -182,6 +182,21 @@ def test_cache_persists_across_instances(tmp_path):
         assert c2.get(ROM, "line") == ("tr", None)
 
 
+def test_cache_clear_per_rom_and_all(tmp_path):
+    with TranslationCache(tmp_path / "cache.db") as c:
+        c.put(ROM, "a", "A")
+        c.put(ROM, "b", "B")
+        c.put("OTHER", "x", "X")
+        assert len(c) == 3
+
+        assert c.clear(ROM) == 2
+        assert c.get(ROM, "a") is None
+        assert c.get("OTHER", "x") == ("X", None)
+
+        assert c.clear() == 1
+        assert len(c) == 0
+
+
 def test_context_window_trims_history():
     async def run():
         client = FakeClient(

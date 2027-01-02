@@ -829,6 +829,7 @@ class AutoHookAgent:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user},
         ]
+        seen_calls: set[tuple[str, str]] = set()
         for turn in range(self._max_turns):
             try:
                 resp = await self._client.chat.completions.create(
@@ -886,14 +887,30 @@ class AutoHookAgent:
                     tc.function.name,
                     args,
                 )
-                result = await self._exec_tool(
-                    tc.function.name, args, rom_hash, rom_name
-                )
+                call_key = (tc.function.name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                if call_key in seen_calls:
+                    result_json = json.dumps(
+                        {
+                            "note": (
+                                "Already called with these exact arguments — "
+                                "result is unchanged above. Try a different address/tool "
+                                "or call register_hook / stop."
+                            )
+                        }
+                    )
+                else:
+                    seen_calls.add(call_key)
+                    result = await self._exec_tool(
+                        tc.function.name, args, rom_hash, rom_name
+                    )
+                    result_json = json.dumps(result, ensure_ascii=False)
+                    if len(result_json) > 4000:
+                        result_json = result_json[:4000] + '..."(truncated)"}'
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json.dumps(result, ensure_ascii=False),
+                        "content": result_json,
                     }
                 )
                 if self._hook is not None:
@@ -913,7 +930,7 @@ class AutoHookAgent:
             lines.append(f"T{i}: {t}")
         if prescan_hits:
             lines.append("Pre-scan hits (Shift-JIS/CP932/EUC-JP/ASCII/UTF-8):")
-            lines.append(json.dumps(list(prescan_hits), ensure_ascii=False))
+            lines.append(json.dumps(list(prescan_hits[:25]), ensure_ascii=False))
             lines.append(
                 "Note: if hits for steps 0, 1, and 2 are at the same offset it "
                 "is a fixed dialogue buffer; if they are nearby sequential "

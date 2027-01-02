@@ -417,6 +417,9 @@ window.addEventListener("pointerup", (e) => {
   }
   const W = window.innerWidth || 1;
   const H = window.innerHeight || 1;
+  // BizHawk is a WinForms app whose MenuStrip (~24px) sits inside GetClientRect().
+  const topInset = 24;
+  const contentH = Math.max(1, H - topInset);
   // BizHawk stretches classic 4:3 CRT cores (e.g. SNES 256x224, NES 256x240)
   // to 4:3 inside the window, while client.screenshot() uses raw pixels.
   let dar = frameW / frameH;
@@ -426,11 +429,11 @@ window.addEventListener("pointerup", (e) => {
   ) {
     dar = 4 / 3;
   }
-  const winAspect = W / H;
-  const gameW = winAspect > dar ? H * dar : W;
-  const gameH = winAspect > dar ? H : W / dar;
+  const winAspect = W / contentH;
+  const gameW = winAspect > dar ? contentH * dar : W;
+  const gameH = winAspect > dar ? contentH : W / dar;
   const padX = (W - gameW) / 2;
-  const padY = (H - gameH) / 2;
+  const padY = topInset + (contentH - gameH) / 2;
   const nx = Math.max(0, Math.min(1, (roi.x - padX) / gameW));
   const ny = Math.max(0, Math.min(1, (roi.y - padY) / gameH));
   const nw = Math.max(0.01, Math.min(1 - nx, roi.w / gameW));

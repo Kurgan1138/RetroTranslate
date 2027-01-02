@@ -31,9 +31,10 @@ from .preprocess import (
 )
 
 DEFAULT_DEBOUNCE_MS = 200
-#: Ignore tiny changes (blinking cursors, small background animations) below
-#: this fraction of total crop pixels.
-DEFAULT_DIFF_THRESHOLD = 0.025
+#: Ignore tiny changes (blinking cursors, minor noise) below this fraction of
+#: total crop pixels. Kept tight because thin white/yellow dialogue glyphs on a
+#: wide black box can add an entire phrase while changing < 2% of pixels.
+DEFAULT_DIFF_THRESHOLD = 0.004
 
 
 class GateState(Enum):

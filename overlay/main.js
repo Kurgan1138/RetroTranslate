@@ -23,6 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
+  win.setAlwaysOnTop(true, "screen-saver");
   // Click-through play mode by default; pills/ROI opt in via IPC.
   win.setIgnoreMouseEvents(true, { forward: true });
   win.loadFile("index.html");
@@ -48,11 +49,14 @@ ipcMain.on("set-bounds", (_e, b) => {
     width: Math.max(1, Math.round(b.w)),
     height: Math.max(1, Math.round(b.h)),
   };
+  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y) || raw.width < 100 || raw.height < 100) {
+    return;
+  }
   const dip =
     process.platform === "win32" && screen.screenToDipRect
       ? screen.screenToDipRect(win, raw)
       : raw;
-  win.setBounds(dip);
+  win.setBounds(dip, false);
 });
 
 ipcMain.on("ignore-mouse", (_e, ignore) => {

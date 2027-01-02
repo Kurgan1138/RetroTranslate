@@ -55,7 +55,8 @@ def extract_json(text: str) -> dict[str, Any]:
             s = s.rstrip()[:-3]
     start, end = s.find("{"), s.rfind("}")
     if start == -1 or end <= start:
-        raise TranslatorError(f"no JSON object in LLM response: {text!r}")
+        preview = text[:160] + ("..." if len(text) > 160 else "")
+        raise TranslatorError(f"no JSON object in LLM response: {preview!r}")
     try:
         obj = json.loads(s[start : end + 1])
     except json.JSONDecodeError as exc:

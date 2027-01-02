@@ -51,29 +51,76 @@ def _client_rect(hwnd: int) -> Rect | None:
     return Rect(pt.x, pt.y, w, h)
 
 
+kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _hwnd_process_name(hwnd: int) -> str:
+    """Return lower-cased executable filename for *hwnd*, or '' on failure."""
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value.rsplit("\\", 1)[-1].lower()
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
 def find_emuhawk_client_rect(
     title_prefix: str = EmuHawkTitlePrefix,
     title_suffix: str = EmuHawkTitleSuffix,
 ) -> Rect | None:
-    """Client-area rect of the first visible BizHawk window."""
-    found: Rect | None = None
+    """Client-area rect of the largest visible BizHawk/EmuHawk window."""
+    best: Rect | None = None
+    best_area = 0
 
     def _cb(hwnd: int, _lparam: int) -> bool:
-        nonlocal found
+        nonlocal best, best_area
         if not user32.IsWindowVisible(hwnd):
             return True
         length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        if buf.value.startswith(title_prefix) or buf.value.endswith(title_suffix):
-            found = _client_rect(hwnd)
-            return False  # stop enumerating
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+        is_match = (
+            title.startswith(title_prefix)
+            or title.endswith(title_suffix)
+            or "bizhawk" in title.lower()
+        )
+        if not is_match:
+            if not title:
+                return True
+            is_match = _hwnd_process_name(hwnd) == "emuhawk.exe"
+        if is_match:
+            # Verify process if matched via generic "bizhawk" substring so browser tabs don't hijack.
+            if (
+                not title.startswith(title_prefix)
+                and not title.endswith(title_suffix)
+            ):
+                pname = _hwnd_process_name(hwnd)
+                if pname and pname != "emuhawk.exe":
+                    return True
+            rect = _client_rect(hwnd)
+            if rect is None or rect.w < 100 or rect.h < 100:
+                return True
+            area = rect.w * rect.h
+            if area > best_area:
+                best = rect
+                best_area = area
         return True
 
     user32.EnumWindows(_EnumWindowsProc(_cb), 0)
-    return found
+    return best
 
 
 class WindowTracker:

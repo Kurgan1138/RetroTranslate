@@ -117,6 +117,9 @@ class Session:
     script_mode: bool = False
     _script_entries: list[tuple[str, str, str | None]] = field(default_factory=list)
     _script_index: int = 0
+    mem_buffer_ms: int = 600
+    _mem_buf: list[str] = field(default_factory=list)
+    _mem_flush_task: asyncio.Task[None] | None = None
     llm_client: Any = None
     llm_cfg: LLMConfig | None = None
     on_shutdown: Callable[[], None] | None = None
@@ -175,6 +178,10 @@ class Session:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("client close failed: %s", exc)
         self.clients.clear()
+        if self._mem_flush_task is not None and not self._mem_flush_task.done():
+            self._mem_flush_task.cancel()
+        self._mem_flush_task = None
+        self._mem_buf = []
         await self.bridge.stop()
 
     # -- broadcast -------------------------------------------------------------
@@ -225,6 +232,10 @@ class Session:
             self._last_ptr_addr = None
             self._script_entries = []
             self._script_index = 0
+            if self._mem_flush_task is not None and not self._mem_flush_task.done():
+                self._mem_flush_task.cancel()
+            self._mem_flush_task = None
+            self._mem_buf = []
             self.mode = "vision"
             if self.gate is not None:
                 self.gate.reset()
@@ -540,6 +551,42 @@ class Session:
         if not text or text == self._last_mem_text:
             return
         self._last_mem_text = text
+        if self.mem_buffer_ms > 0:
+            if not self._mem_buf or self._mem_buf[-1] != text:
+                self._mem_buf.append(text)
+            if self._mem_flush_task is not None and not self._mem_flush_task.done():
+                self._mem_flush_task.cancel()
+                self._mem_flush_task = None
+            # Flush immediately on sentence/box-ending punctuation; otherwise wait
+            # briefly so wrapped mid-sentence lines combine before translating.
+            if text.rstrip().endswith(("。", "！", "？", "!", "?", "」", "』", "）", ")", "…")):
+                await self._flush_mem_buf()
+            else:
+                self._mem_flush_task = asyncio.create_task(
+                    self._delayed_flush_mem_buf(), name="mem-buf-flush"
+                )
+            return
+        await self._translate_mem_text(text)
+
+    async def _delayed_flush_mem_buf(self) -> None:
+        try:
+            await asyncio.sleep(self.mem_buffer_ms / 1000.0)
+        except asyncio.CancelledError:
+            return
+        self._mem_flush_task = None
+        await self._flush_mem_buf()
+
+    async def _flush_mem_buf(self) -> None:
+        if not self._mem_buf:
+            return
+        combined = "".join(self._mem_buf).strip()
+        self._mem_buf = []
+        if combined:
+            await self._translate_mem_text(combined)
+
+    async def _translate_mem_text(self, text: str) -> None:
+        if self.translator is None:
+            return
         t0 = time.perf_counter()
         rom_hash = self.rom_hash or "unknown"
         cached = False
@@ -556,8 +603,15 @@ class Session:
                         text, glossary=self.glossary, custom_prompt=self.custom_prompt
                     )
                 )
-            except Exception:  # noqa: BLE001
-                logger.exception("memory_hook translation failed")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("memory_hook translation failed: %s", exc)
+                await self.broadcast(
+                    {
+                        "type": "ack",
+                        "cmd": "memory_hook",
+                        "note": "LLM JSON error (skipped)",
+                    }
+                )
                 return
             if not ok or res is None:
                 return
@@ -686,17 +740,27 @@ class Session:
     async def _window_track(self) -> None:
         interval = 1.0 / self.track_hz
         while self._running:
-            rect, changed = self.tracker.poll()
-            if changed and rect is not None:
-                await self.broadcast(
-                    {
-                        "type": "window_rect",
-                        "x": rect.x,
-                        "y": rect.y,
-                        "w": rect.w,
-                        "h": rect.h,
-                    }
-                )
+            try:
+                rect, changed = self.tracker.poll()
+                if changed and rect is not None:
+                    logger.info(
+                        "window_rect: x=%d y=%d w=%d h=%d",
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                    )
+                    await self.broadcast(
+                        {
+                            "type": "window_rect",
+                            "x": rect.x,
+                            "y": rect.y,
+                            "w": rect.w,
+                            "h": rect.h,
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                logger.exception("window_track poll failed")
             await asyncio.sleep(interval)
 
     # -- overlay commands -----------------------------------------------------------

@@ -392,3 +392,32 @@ def test_cancel_llm_aborts_inflight_call():
         assert ws.msgs[-1]["type"] == "status" and ws.msgs[-1]["llm_busy"] is False
 
     asyncio.run(run())
+
+
+def test_memory_hook_buffers_mid_sentence_lines():
+    import base64
+    from app.memory import MemoryHook
+
+    async def run():
+        sess = make_session()
+        sess.mem_buffer_ms = 200
+        sess.mode = "memory_hook"
+        sess.active_hook = MemoryHook(
+            domain="MainRAM", addr=0x100, length=64, encoding="shift_jis"
+        )
+        ws = FakeWS()
+        sess.clients.add(ws)
+
+        def b64(s: str) -> str:
+            return base64.b64encode(s.encode("cp932")).decode("ascii")
+
+        await sess._handle_memory_changed({"bytes_b64": b64("逆に言えば、もは")})
+        await sess._handle_memory_changed({"bytes_b64": b64("や一生の生活")})
+        assert not [m for m in ws.msgs if m.get("type") == "translation"]
+
+        await sess._handle_memory_changed({"bytes_b64": b64("を余儀なくされる。")})
+        trs = [m for m in ws.msgs if m.get("type") == "translation"]
+        assert len(trs) == 1
+        assert trs[0]["original"] == "逆に言えば、もはや一生の生活を余儀なくされる。"
+
+    asyncio.run(run())

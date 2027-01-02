@@ -119,7 +119,7 @@ class Session:
     script_mode: bool = False
     _script_entries: list[tuple[str, str, str | None]] = field(default_factory=list)
     _script_index: int = 0
-    mem_buffer_ms: int = 600
+    mem_buffer_ms: int = 2500
     _mem_buf: list[str] = field(default_factory=list)
     _mem_flush_task: asyncio.Task[None] | None = None
     llm_client: Any = None
@@ -527,20 +527,42 @@ class Session:
                     await self._load_script_scene(raw_mem)
                     return
                 if not self.active_hook.end_bytes:
-                    # End-of-line / delta-slicing pointer hook (e.g. Dangerous Toys RAM:0x02230C).
-                    # On initial seed, backward reset, or large transition spike, re-seed and skip
-                    # instead of dumping 512 bytes of stale/repeated script.
-                    if prev_addr is None or cur_addr <= prev_addr or cur_addr - prev_addr > 512:
+                    # End-of-line / delta-slicing pointer hook (e.g. Dangerous Toys RAM:0x02230C,
+                    # Pro Student G AliceSoft S-DPS RAM:0x018B5C).
+                    if prev_addr is None:
                         logger.info(
-                            "pointer hook: re-seeded ptr=0x%X addr=0x%X (prev=%s)",
+                            "pointer hook: re-seeded ptr=0x%X addr=0x%X (prev=None)",
                             ptr_val,
                             cur_addr,
-                            hex(prev_addr) if prev_addr is not None else None,
                         )
                         return
-                    read_addr = prev_addr
-                    read_len = cur_addr - prev_addr
+                    is_jump = cur_addr <= prev_addr or cur_addr - prev_addr > 512
+                    if is_jump:
+                        if self.active_hook.encoding != "alicesoft_sjis":
+                            logger.info(
+                                "pointer hook: re-seeded ptr=0x%X addr=0x%X (prev=%s)",
+                                ptr_val,
+                                cur_addr,
+                                hex(prev_addr),
+                            )
+                            return
+                        # On AliceSoft menu branch jumps, recover the just-printed line
+                        # by scanning backwards from cur_addr to the previous box/line break.
+                        back_len = min(160, cur_addr)
+                        read_addr = cur_addr - back_len
+                        read_len = back_len
+                        logger.info(
+                            "pointer hook: branch jump ptr=0x%X addr=0x%X (prev=%s); reading %dB back",
+                            ptr_val,
+                            cur_addr,
+                            hex(prev_addr),
+                            read_len,
+                        )
+                    else:
+                        read_addr = prev_addr
+                        read_len = cur_addr - prev_addr
                 else:
+                    is_jump = False
                     read_addr = cur_addr
                     read_len = 512
                 resp = await self.bridge.request(
@@ -553,6 +575,18 @@ class Session:
                 if not resp.get("ok"):
                     return
                 raw_mem = base64.b64decode(resp["data"]["bytes_b64"])
+                if not self.active_hook.end_bytes and is_jump:
+                    # Trim trailing break bytes, then keep only the text after the prior break.
+                    trimmed = raw_mem.rstrip(b"\x00\x41\x52")
+                    cut = max(
+                        trimmed.rfind(b"\x00"),
+                        trimmed.rfind(b"\x41"),
+                        trimmed.rfind(b"\x52"),
+                    )
+                    if cut >= 0:
+                        raw_mem = trimmed[cut + 1 :]
+                    else:
+                        raw_mem = trimmed
                 text = self._decode_hook_bytes(raw_mem)
                 if not text or raw_mem[:8] == b"\x00" * 8:
                     logger.info(
@@ -585,20 +619,27 @@ class Session:
             if self._mem_flush_task is not None and not self._mem_flush_task.done():
                 self._mem_flush_task.cancel()
                 self._mem_flush_task = None
-            # Flush immediately on sentence/box-ending punctuation; otherwise wait
-            # briefly so wrapped mid-sentence lines combine before translating.
-            if text.rstrip().endswith(("。", "！", "？", "!", "?", "」", "』", "）", ")", "…")):
+            # Flush immediately on sentence/box-ending punctuation (unless a 「 quote
+            # is still open); otherwise wait so slow/paused lines stay combined.
+            combined_so_far = "".join(self._mem_buf)
+            open_quote = combined_so_far.count("「") > combined_so_far.count("」")
+            ends_sentence = text.rstrip().endswith(
+                ("。", "！", "？", "!", "?", "」", "』", "）", ")", "…")
+            )
+            if ends_sentence and not open_quote:
                 await self._flush_mem_buf()
             else:
+                delay_ms = 6000 if open_quote else self.mem_buffer_ms
                 self._mem_flush_task = asyncio.create_task(
-                    self._delayed_flush_mem_buf(), name="mem-buf-flush"
+                    self._delayed_flush_mem_buf(delay_ms), name="mem-buf-flush"
                 )
             return
         await self._translate_mem_text(text)
 
-    async def _delayed_flush_mem_buf(self) -> None:
+    async def _delayed_flush_mem_buf(self, delay_ms: int | None = None) -> None:
+        wait_ms = self.mem_buffer_ms if delay_ms is None else delay_ms
         try:
-            await asyncio.sleep(self.mem_buffer_ms / 1000.0)
+            await asyncio.sleep(wait_ms / 1000.0)
         except asyncio.CancelledError:
             return
         self._mem_flush_task = None

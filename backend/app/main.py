@@ -546,48 +546,103 @@ class Session:
                                 hex(prev_addr),
                             )
                             return
-                        # On AliceSoft menu branch jumps, recover the just-printed line
-                        # by scanning backwards from cur_addr to the previous box/line break.
-                        back_len = min(160, cur_addr)
-                        read_addr = cur_addr - back_len
-                        read_len = back_len
-                        logger.info(
-                            "pointer hook: branch jump ptr=0x%X addr=0x%X (prev=%s); reading %dB back",
-                            ptr_val,
-                            cur_addr,
-                            hex(prev_addr),
-                            read_len,
-                        )
+                        if cur_addr < prev_addr:
+                            # Backward jump back to a menu loop: the engine may have
+                            # printed one final short line right after prev_addr within
+                            # the same watch poll. Peek forward from prev_addr first.
+                            tail_resp = await self.bridge.request(
+                                "read_memory",
+                                domain=self.active_hook.domain,
+                                addr=prev_addr,
+                                length=96,
+                                timeout=5.0,
+                            )
+                            if tail_resp.get("ok"):
+                                tail_raw = base64.b64decode(tail_resp["data"]["bytes_b64"])
+                                tail_raw = tail_raw.lstrip(b"\x00\x41\x52")
+                                stop_idx = len(tail_raw)
+                                for delim in (b"\x00", b"\x41"):
+                                    pos = tail_raw.find(delim)
+                                    if 0 <= pos < stop_idx:
+                                        stop_idx = pos
+                                tail_text = self._decode_hook_bytes(tail_raw[:stop_idx])
+                                if tail_text and any(
+                                    ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff")
+                                    for ch in tail_text
+                                ):
+                                    logger.info(
+                                        "pointer hook: recovered trailing line at %s: %s",
+                                        hex(prev_addr),
+                                        tail_text[:80].replace("\n", " / "),
+                                    )
+                                    text = tail_text
+                                    # Bypass normal read_memory path below; proceed to buffer/translate.
+                                    raw_mem = tail_raw[:stop_idx]
+                                    tail_recovered = True
+                                else:
+                                    tail_recovered = False
+                            else:
+                                tail_recovered = False
+                        else:
+                            tail_recovered = False
+                        if not tail_recovered:
+                            # On AliceSoft forward menu branch jumps, recover the just-printed line
+                            # by scanning backwards from cur_addr to the previous box/line break.
+                            back_len = min(160, cur_addr)
+                            read_addr = cur_addr - back_len
+                            read_len = back_len
+                            logger.info(
+                                "pointer hook: branch jump ptr=0x%X addr=0x%X (prev=%s); reading %dB back",
+                                ptr_val,
+                                cur_addr,
+                                hex(prev_addr),
+                                read_len,
+                            )
                     else:
+                        tail_recovered = False
                         read_addr = prev_addr
                         read_len = cur_addr - prev_addr
                 else:
                     is_jump = False
+                    tail_recovered = False
                     read_addr = cur_addr
                     read_len = 512
-                resp = await self.bridge.request(
-                    "read_memory",
-                    domain=self.active_hook.domain,
-                    addr=read_addr,
-                    length=read_len,
-                    timeout=5.0,
-                )
-                if not resp.get("ok"):
-                    return
-                raw_mem = base64.b64decode(resp["data"]["bytes_b64"])
-                if not self.active_hook.end_bytes and is_jump:
-                    # Trim trailing break bytes, then keep only the text after the prior break.
-                    trimmed = raw_mem.rstrip(b"\x00\x41\x52")
-                    cut = max(
-                        trimmed.rfind(b"\x00"),
-                        trimmed.rfind(b"\x41"),
-                        trimmed.rfind(b"\x52"),
+                if not tail_recovered:
+                    resp = await self.bridge.request(
+                        "read_memory",
+                        domain=self.active_hook.domain,
+                        addr=read_addr,
+                        length=read_len,
+                        timeout=5.0,
                     )
-                    if cut >= 0:
-                        raw_mem = trimmed[cut + 1 :]
-                    else:
-                        raw_mem = trimmed
-                text = self._decode_hook_bytes(raw_mem)
+                    if not resp.get("ok"):
+                        return
+                    raw_mem = base64.b64decode(resp["data"]["bytes_b64"])
+                    if not self.active_hook.end_bytes and is_jump:
+                        # Trim trailing break bytes, then keep only the text after the prior break.
+                        trimmed = raw_mem.rstrip(b"\x00\x41\x52")
+                        cut = max(
+                            trimmed.rfind(b"\x00"),
+                            trimmed.rfind(b"\x41"),
+                            trimmed.rfind(b"\x52"),
+                        )
+                        if cut >= 0:
+                            raw_mem = trimmed[cut + 1 :]
+                        else:
+                            raw_mem = trimmed
+                    text = self._decode_hook_bytes(raw_mem)
+                    if not self.active_hook.end_bytes and is_jump:
+                        # Skip non-dialogue bytecode when returning to a menu loop (e.g. "□{").
+                        if not any(
+                            ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff")
+                            for ch in text
+                        ):
+                            logger.info(
+                                "pointer hook: skipped non-JP branch jump ptr=0x%X text=%r",
+                                ptr_val,
+                                text,
+                            )
+                            return
                 if not text or raw_mem[:8] == b"\x00" * 8:
                     logger.info(
                         "pointer hook: skipped empty/zero read ptr=0x%X addr=0x%X",

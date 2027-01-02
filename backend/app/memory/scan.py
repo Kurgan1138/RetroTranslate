@@ -161,6 +161,57 @@ def decode_jis_be(data: bytes) -> str:
     return "".join(out).strip()
 
 
+#: AliceSoft System 2/3 1-byte JIS X 0201 -> hiragana/punctuation map (0xA1..0xDF).
+_ALICESOFT_1BYTE: dict[int, str] = {
+    0xA1: "。", 0xA2: "「", 0xA3: "」", 0xA4: "、", 0xA5: "・",
+    0xA6: "を", 0xA7: "ぁ", 0xA8: "ぃ", 0xA9: "ぅ", 0xAA: "ぇ",
+    0xAB: "ぉ", 0xAC: "ゃ", 0xAD: "ゅ", 0xAE: "ょ", 0xAF: "っ",
+    0xB0: "ー",
+    0xB1: "あ", 0xB2: "い", 0xB3: "う", 0xB4: "え", 0xB5: "お",
+    0xB6: "か", 0xB7: "き", 0xB8: "く", 0xB9: "け", 0xBA: "こ",
+    0xBB: "さ", 0xBC: "し", 0xBD: "す", 0xBE: "せ", 0xBF: "そ",
+    0xC0: "た", 0xC1: "ち", 0xC2: "つ", 0xC3: "て", 0xC4: "と",
+    0xC5: "な", 0xC6: "に", 0xC7: "ぬ", 0xC8: "ね", 0xC9: "の",
+    0xCA: "は", 0xCB: "ひ", 0xCC: "ふ", 0xCD: "へ", 0xCE: "ほ",
+    0xCF: "ま", 0xD0: "み", 0xD1: "む", 0xD2: "め", 0xD3: "も",
+    0xD4: "や", 0xD5: "ゆ", 0xD6: "よ",
+    0xD7: "ら", 0xD8: "り", 0xD9: "る", 0xDA: "れ", 0xDB: "ろ",
+    0xDC: "わ", 0xDD: "ん",
+    0xDE: "゛", 0xDF: "゜",
+}
+
+
+def decode_alicesoft_sjis(raw: bytes) -> str:
+    """Decode AliceSoft System 2/3 hybrid Shift-JIS + 1-byte hiragana script bytes."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x00:
+            out.append("\n")
+            i += 1
+        elif b == 0x52:  # 'R' = newline opcode
+            out.append("\n")
+            i += 1
+        elif b == 0x41:  # 'A' = wait-for-click / box end opcode
+            out.append("\n")
+            i += 1
+        elif (0x81 <= b <= 0x9F or 0xE0 <= b <= 0xEF) and i + 1 < n:
+            pair = raw[i : i + 2]
+            out.append(pair.decode("cp932", errors="ignore"))
+            i += 2
+        elif b in _ALICESOFT_1BYTE:
+            out.append(_ALICESOFT_1BYTE[b])
+            i += 1
+        elif 0x20 <= b < 0x7F:
+            out.append(chr(b))
+            i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
 def encode_text(text: str, encoding: str) -> bytes:
     """Encode *text* for *encoding*, falling back Shift-JIS -> CP932.
 

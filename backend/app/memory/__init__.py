@@ -17,6 +17,7 @@ from .pointer import PointerMatch, find_script_pointer
 from .scan import (
     DEFAULT_ENCODINGS,
     TextHit,
+    decode_alicesoft_sjis,
     decode_jis_be,
     decode_jis_le,
     decode_pc98_tvram,
@@ -61,6 +62,7 @@ __all__ = [
     "TILE_BYTES",
     "char_pattern",
     "clean_line",
+    "decode_alicesoft_sjis",
     "decode_jis_be",
     "decode_jis_le",
     "decode_pc98_tvram",

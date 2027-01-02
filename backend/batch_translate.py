@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO_ROOT / "backend"))
 from app.llm import LLMConfig, TranslationCache, extract_json, make_client  # noqa: E402
 from app.memory import (  # noqa: E402
     ProfileStore,
+    decode_alicesoft_sjis,
     decode_jis_be,
     decode_jis_le,
     decode_pc98_tvram,
@@ -50,6 +51,8 @@ BATCH_SYSTEM = (
 
 def decode_script_bytes(raw: bytes, encoding: str) -> str:
     """Decode raw script bytes using *encoding*."""
+    if encoding == "alicesoft_sjis":
+        return decode_alicesoft_sjis(raw)
     if encoding == "jis_le":
         return decode_jis_le(raw)
     if encoding == "jis_be":
@@ -273,7 +276,16 @@ def main() -> int:
     parser.add_argument("--rom-hash", default="", help="ROM hash key in profiles/translations.db")
     parser.add_argument(
         "--encoding",
-        choices=("jis_le", "jis_be", "pc98_tvram", "shift_jis", "cp932", "euc_jp", "utf-8"),
+        choices=(
+            "alicesoft_sjis",
+            "jis_le",
+            "jis_be",
+            "pc98_tvram",
+            "shift_jis",
+            "cp932",
+            "euc_jp",
+            "utf-8",
+        ),
         default="shift_jis",
         help="Source script encoding",
     )

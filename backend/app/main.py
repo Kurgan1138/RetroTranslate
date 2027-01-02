@@ -52,6 +52,7 @@ from .memory import (
     MemoryHook,
     ProfileStore,
     Tbl,
+    decode_alicesoft_sjis,
     decode_jis_be,
     decode_jis_le,
     decode_pc98_tvram,
@@ -326,6 +327,8 @@ class Session:
                 end_bytes=hook.end_bytes,
             )
             return tbl.decode(raw).strip()
+        if hook.encoding == "alicesoft_sjis":
+            return decode_alicesoft_sjis(raw).strip()
         if hook.encoding == "pc98_tvram":
             return decode_pc98_tvram(raw).strip()
         if hook.encoding == "jis_le":

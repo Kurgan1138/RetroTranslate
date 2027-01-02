@@ -296,3 +296,15 @@ def test_jis_le_and_jis_be_encode_decode_and_scan():
     buf_be = b"\x00" * 40 + raw_be + b"\x00" * 16
     hits_be = scan_all(buf_be, "中居美明日")
     assert any(h.encoding == "jis_be" and h.offset == 40 for h in hits_be)
+
+
+def test_decode_alicesoft_sjis_hybrid():
+    from app.memory import decode_alicesoft_sjis
+
+    # Real Prostudent G (AliceSoft System 2/3) bytes from MainRAM:0x01A1F8
+    raw = bytes.fromhex(
+        "41BCB6BCA5A5BFDDC5C982AABABAC695FAD88D9ECFDAD98CB488F682C5B1D9CA82B8C5B2"
+        "52D6C5A5A5A5A5A5"
+    )
+    decoded = decode_alicesoft_sjis(raw)
+    assert decoded == "\nしかし・・そんなのがここに放り込まれる原因であるはずない\nよな・・・・・"

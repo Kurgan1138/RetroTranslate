@@ -74,6 +74,23 @@ OCR_SYSTEM = (
     'Respond with ONLY a JSON object: {"source_text": "..."}'
 )
 
+MENU_OCR_SYSTEM = (
+    "You are a retro-game menu OCR engine for Japanese command/menu boxes. "
+    "List EVERY visible menu option or command on its own separate line in "
+    "top-to-bottom order. Ignore highlight boxes, cursors, arrows, borders, "
+    "and background graphics. Never join two commands onto the same line. "
+    'Respond with ONLY a JSON object: {"source_text": "cmd1\\ncmd2\\n..."}'
+)
+
+MENU_TRANSLATE_SYSTEM = (
+    "You are a retro-game UI translator. Translate each line of the given "
+    "Japanese command/menu list independently into a concise English UI label "
+    "(1-3 words per line). Keep the EXACT same number of lines and order, "
+    "separated by \\n. NEVER combine lines into a sentence. Use the glossary "
+    "for terms. "
+    'Respond with ONLY a JSON object: {"translation": "Label 1\\nLabel 2\\n...", "speaker": null}'
+)
+
 TRANSLATE_SYSTEM = (
     "You are a retro-game translator. Translate the given Japanese dialogue "
     "line into natural English, keeping tone, accuracy, and brevity. Use the "
@@ -105,10 +122,10 @@ class Translator:
 
     # -- stages -------------------------------------------------------------
 
-    async def ocr(self, image: Image.Image) -> str:
+    async def ocr(self, image: Image.Image, *, system_prompt: str = OCR_SYSTEM) -> str:
         """Stage 1: VLM extracts exact source text from a cropped image."""
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": OCR_SYSTEM},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
@@ -137,6 +154,7 @@ class Translator:
         context: list[str] | None = None,
         glossary: dict[str, str] | None = None,
         custom_prompt: str | None = None,
+        system_prompt: str = TRANSLATE_SYSTEM,
     ) -> tuple[str, str | None]:
         """Stage 2: text LLM translation with context + glossary."""
         ctx = context if context is not None else list(self._history)
@@ -149,7 +167,7 @@ class Translator:
             f"Line to translate:\n{source_text}"
         )
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": TRANSLATE_SYSTEM},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user},
         ]
         resp = await self._client.chat.completions.create(
@@ -203,6 +221,48 @@ class Translator:
         return DialogueTranslation(
             source_text=source_text,
             speaker=speaker,
+            translation=translation,
+            cached=False,
+        )
+
+    async def translate_menu(
+        self,
+        image: Image.Image,
+        *,
+        rom_hash: str,
+        glossary: dict[str, str] | None = None,
+        custom_prompt: str | None = None,
+    ) -> DialogueTranslation | None:
+        """One-shot OCR -> cache -> command-list translation (never merges lines)."""
+        source_text = await self.ocr(image, system_prompt=MENU_OCR_SYSTEM)
+        if not source_text:
+            return None
+
+        cache_key = f"menu:{source_text}"
+        if self._cache is not None:
+            hit = await asyncio.to_thread(self._cache.get, rom_hash, cache_key)
+            if hit is not None:
+                return DialogueTranslation(
+                    source_text=source_text,
+                    speaker=None,
+                    translation=hit[0],
+                    cached=True,
+                )
+
+        translation, _ = await self.translate(
+            source_text,
+            context=[],
+            glossary=glossary,
+            custom_prompt=custom_prompt,
+            system_prompt=MENU_TRANSLATE_SYSTEM,
+        )
+        if self._cache is not None:
+            await asyncio.to_thread(
+                self._cache.put, rom_hash, cache_key, translation, None
+            )
+        return DialogueTranslation(
+            source_text=source_text,
+            speaker=None,
             translation=translation,
             cached=False,
         )

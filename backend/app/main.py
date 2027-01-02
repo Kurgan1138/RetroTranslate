@@ -96,6 +96,7 @@ class Session:
 
     gate: StabilityGate | None = None
     roi: Roi | NormalizedRoi | None = None
+    menu_roi: Roi | NormalizedRoi | None = None
     glossary: dict[str, str] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
     rom_name: str | None = None
@@ -252,9 +253,30 @@ class Session:
             return
         store = ProfileStore(Path("profiles"))
         profile_path = store.path(self.rom_hash)
+        if not profile_path.exists() and self.rom_name:
+            # Writable disk images (e.g. PC-98 .HDI) change SHA-1 whenever the
+            # game saves or updates timestamps. Fall back to matching rom_name
+            # so hooks, menu ROIs, glossaries, and cached translations persist.
+            target = self.rom_name.strip().lower()
+            for cand in sorted(Path("profiles").glob("*.json")):
+                try:
+                    data = store.load(cand.stem)
+                except Exception:  # noqa: BLE001
+                    continue
+                if str(data.get("rom_name", "")).strip().lower() == target:
+                    profile_path = cand
+                    stable_hash = str(data.get("rom_hash") or cand.stem)
+                    logger.info(
+                        "profile hash changed (%s -> %s); matched by rom_name %r",
+                        self.rom_hash,
+                        stable_hash,
+                        self.rom_name,
+                    )
+                    self.rom_hash = stable_hash
+                    break
         if not profile_path.exists():
             return
-        profile = store.load(self.rom_hash)
+        profile = store.load(profile_path.stem)
         if isinstance(profile.get("glossary"), dict):
             self.glossary.update(
                 {str(k): str(v) for k, v in profile["glossary"].items()}
@@ -262,6 +284,9 @@ class Session:
         roi_data = profile.get("vision_roi")
         if isinstance(roi_data, dict) and all(k in roi_data for k in ("x", "y", "w", "h")):
             self._set_roi(roi_data)
+        menu_roi_data = profile.get("menu_roi")
+        if isinstance(menu_roi_data, dict) and all(k in menu_roi_data for k in ("x", "y", "w", "h")):
+            self._set_menu_roi(menu_roi_data)
         if profile.get("ocr_filter") in ("none", "white", "yellow"):
             self.ocr_filter = str(profile["ocr_filter"])
         if isinstance(profile.get("custom_prompt"), str):
@@ -772,6 +797,10 @@ class Session:
         ctype = msg.get("type")
         if ctype == "set_roi":
             self._set_roi(msg)
+        elif ctype == "set_menu_roi":
+            self._set_menu_roi(msg)
+        elif ctype == "translate_menu":
+            await self._translate_menu()
         elif ctype == "trigger_ocr":
             await self._trigger_ocr()
         elif ctype == "update_glossary":
@@ -908,6 +937,73 @@ class Session:
         self.roi = roi
         self.gate = StabilityGate(roi, text_filter=self.ocr_filter)
         logger.info("ROI set: %r (filter=%s)", roi, self.ocr_filter)
+
+    def _set_menu_roi(self, msg: dict[str, Any]) -> None:
+        vals = [msg.get(k) for k in ("x", "y", "w", "h")]
+        if not all(isinstance(v, (int, float)) for v in vals):
+            logger.warning("set_menu_roi with bad values: %r", msg)
+            return
+        x, y, w, h = (float(v) for v in vals)  # type: ignore[misc]
+        if max(x, y, w, h) <= 1.0:
+            roi: Roi | NormalizedRoi = NormalizedRoi(x=x, y=y, w=w, h=h)
+        else:
+            roi = Roi(x=int(x), y=int(y), w=int(w), h=int(h))
+            try:
+                roi.validate(self.frame_w, self.frame_h)
+            except ValueError as exc:
+                logger.warning("set_menu_roi rejected: %s", exc)
+                return
+        self.menu_roi = roi
+        if self.rom_hash:
+            store = ProfileStore(Path("profiles"))
+            prof = store.load(self.rom_hash)
+            prof["menu_roi"] = {"x": x, "y": y, "w": w, "h": h}
+            store.save(self.rom_hash, prof)
+        logger.info("Menu ROI set: %r", roi)
+
+    async def _translate_menu(self) -> None:
+        if not self.bridge.connected or self.translator is None:
+            return
+        roi = self.menu_roi or self.roi
+        if roi is None:
+            await self.broadcast(
+                {"type": "ack", "cmd": "translate_menu", "note": "Draw MenuBox first"}
+            )
+            return
+        img = await self._capture()
+        if img is None:
+            return
+        crop = crop_roi(img, roi)
+        if self.ocr_filter != "none":
+            crop = isolate_text(crop, self.ocr_filter)
+        t0 = time.perf_counter()
+        try:
+            ok, tr = await self._run_llm(
+                self.translator.translate_menu(
+                    crop,
+                    rom_hash=self.rom_hash or "unknown",
+                    glossary=self.glossary,
+                    custom_prompt=self.custom_prompt,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("menu translation failed: %s", exc)
+            await self.broadcast(
+                {"type": "ack", "cmd": "translate_menu", "note": "Menu OCR failed"}
+            )
+            return
+        if not ok or tr is None:
+            return
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        await self.broadcast(
+            {
+                "type": "menu_translation",
+                "original": tr.source_text,
+                "translated": tr.translation,
+                "latency_ms": latency_ms,
+                "cached": tr.cached,
+            }
+        )
 
     # -- auto-hook (Task 2.3) -------------------------------------------------
 

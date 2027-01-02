@@ -259,3 +259,31 @@ def test_cache_find_scene_entries_orders_and_prefers_longer(tmp_path: Path):
             "Good morning, nice weather today.",
             "Come on, let's head to school.",
         ]
+
+
+def test_translate_menu_uses_command_prompts_and_caches(tmp_path: Path):
+    async def run():
+        db = tmp_path / "menu.db"
+        with TranslationCache(db) as cache:
+            client = FakeClient(
+                [
+                    '{"source_text": "戻る\\nセーブ\\n持ち物\\n補助機能"}',
+                    '{"translation": "Back\\nSave\\nItems\\nSupport", "speaker": null}',
+                    '{"source_text": "戻る\\nセーブ\\n持ち物\\n補助機能"}',
+                ]
+            )
+            t = Translator(client, CFG, cache=cache)
+            first = await t.translate_menu(crop_image(), rom_hash=ROM)
+            assert first is not None
+            assert first.cached is False
+            assert first.translation == "Back\nSave\nItems\nSupport"
+            assert "command/menu" in client.calls[0]["messages"][0]["content"]
+            assert "NEVER combine lines" in client.calls[1]["messages"][0]["content"]
+            # Second identical menu hits cache without calling Stage 2 translation.
+            second = await t.translate_menu(crop_image(), rom_hash=ROM)
+            assert second is not None
+            assert second.cached is True
+            assert second.translation == "Back\nSave\nItems\nSupport"
+            assert len(client.calls) == 3
+
+    _run(run())

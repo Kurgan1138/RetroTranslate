@@ -81,6 +81,32 @@ body {
   font-size: 11px;
 }
 
+#menu-box {
+  position: absolute;
+  top: 40px;
+  right: 8px;
+  min-width: 140px;
+  max-width: 320px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 193, 7, 0.85);
+  border-radius: 8px;
+  background: rgba(15, 15, 20, 0.9);
+  color: #fff;
+  font-size: 14px;
+  line-height: 1.4;
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 17;
+}
+#menu-title {
+  font-size: 11px;
+  color: rgba(255, 213, 79, 0.95);
+  margin-bottom: 3px;
+}
+#menu-text {
+  white-space: pre-line;
+}
+
 /* OCR filter preview box (click to dismiss) */
 #preview-box {
   position: absolute;

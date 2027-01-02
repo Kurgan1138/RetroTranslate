@@ -15,6 +15,7 @@ let setupMode = false;
 let dragging = null; // {startX, startY}
 let panelDrag = null; // {el, key, offsetX, offsetY, startX, startY, moved, onClick}
 let roi = null; // {x, y, w, h} in window pixels
+let roiTarget = "dialogue"; // "dialogue" | "menu"
 let hookWaitingStep = false;
 let frameW = 256;
 let frameH = 224;
@@ -50,6 +51,11 @@ function handle(msg) {
       break;
     case "translation":
       renderTranslation(msg);
+      break;
+    case "menu_translation":
+      $("menu-text").textContent = msg.translated;
+      $("menu-box").classList.remove("hidden");
+      $("status-latency").textContent = ` ${msg.cached ? "0ms" : msg.latency_ms + "ms"}`;
       break;
     case "subtitle":
       renderSubtitle(msg);
@@ -151,6 +157,7 @@ function renderTranslation(msg) {
     badge.classList.add("hidden");
   }
   translationBox.classList.remove("hidden");
+  clampPanelToViewport(translationBox);
   $("status-latency").textContent = ` ${msg.latency_ms}ms`;
   const row = document.createElement("div");
   row.className = "history-row";
@@ -185,8 +192,10 @@ function flashStatus(text) {
 }
 
 // -- setup mode / ROI --------------------------------------------------------
-function setSetupMode(enabled) {
+function setSetupMode(enabled, target = "dialogue") {
   setupMode = Boolean(enabled);
+  roiTarget = target;
+  roiBox.style.borderColor = target === "menu" ? "#ffc107" : "";
   roiLayer.classList.toggle("hidden", !setupMode);
   window.overlay.setIgnoreMouse(!setupMode);
   document.body.classList.toggle("setup", setupMode);
@@ -209,7 +218,15 @@ $("pills").addEventListener("click", (e) => {
   }
 });
 
-$("pill-region").addEventListener("click", () => setSetupMode(!setupMode));
+$("pill-region").addEventListener("click", () => setSetupMode(!setupMode, "dialogue"));
+$("pill-menu").addEventListener("click", () => {
+  send({ type: "translate_menu" });
+  flashStatus("Menu...");
+});
+$("pill-menu-region").addEventListener("click", () => setSetupMode(!setupMode, "menu"));
+$("menu-box").addEventListener("click", () => {
+  $("menu-box").classList.add("hidden");
+});
 $("pill-auto").addEventListener("click", () => {
   const next = !$("pill-auto").classList.contains("active");
   $("pill-auto").classList.toggle("active", next);
@@ -301,6 +318,24 @@ function applySavedPosition(el, key) {
   } catch {}
 }
 
+function clampPanelToViewport(el) {
+  if (!el || el.classList.contains("hidden")) return;
+  if (el.style.left === "" && el.style.top === "") return;
+  const W = window.innerWidth || 1;
+  const H = window.innerHeight || 1;
+  const rect = el.getBoundingClientRect();
+  const maxLeft = Math.max(0, W - rect.width);
+  const maxTop = Math.max(0, H - rect.height);
+  const curLeft = parseFloat(el.style.left);
+  const curTop = parseFloat(el.style.top);
+  if (Number.isFinite(curLeft)) {
+    el.style.left = `${Math.max(0, Math.min(curLeft, maxLeft))}px`;
+  }
+  if (Number.isFinite(curTop)) {
+    el.style.top = `${Math.max(0, Math.min(curTop, maxTop))}px`;
+  }
+}
+
 function makeDraggable(el, key, { onClick } = {}) {
   applySavedPosition(el, key);
   el.addEventListener("pointerdown", (e) => {
@@ -327,6 +362,10 @@ function makeDraggable(el, key, { onClick } = {}) {
 makeDraggable(translationBox, "translation");
 makeDraggable($("preview-box"), "preview", {
   onClick: () => $("preview-box").classList.add("hidden"),
+});
+window.addEventListener("resize", () => {
+  clampPanelToViewport(translationBox);
+  clampPanelToViewport($("preview-box"));
 });
 
 $("pill-stt").addEventListener("click", () =>
@@ -439,14 +478,16 @@ window.addEventListener("pointerup", (e) => {
   const nw = Math.max(0.01, Math.min(1 - nx, roi.w / gameW));
   const nh = Math.max(0.01, Math.min(1 - ny, roi.h / gameH));
   send({
-    type: "set_roi",
+    type: roiTarget === "menu" ? "set_menu_roi" : "set_roi",
     x: nx,
     y: ny,
     w: nw,
     h: nh,
   });
-  if ($("pill-ocr").classList.contains("active")) {
+  if (roiTarget === "menu") {
+    send({ type: "translate_menu" });
+  } else if ($("pill-ocr").classList.contains("active")) {
     send({ type: "trigger_ocr" });
   }
-  setSetupMode(false);
+  setSetupMode(false, "dialogue");
 });

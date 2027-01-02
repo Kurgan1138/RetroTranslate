@@ -25,6 +25,8 @@
       <button id="pill-next" class="pillbtn hidden" title="Next script entry">▶</button>
       <button id="pill-ocr" class="pillbtn active" title="Toggle continuous Vision OCR">OCR</button>
       <button id="pill-now" class="pillbtn" title="Translate current frame immediately (uses full frame if no ROI)">Translate</button>
+      <button id="pill-menu" class="pillbtn" title="One-shot translate command/menu box (keeps each item on its own line)">Menu</button>
+      <button id="pill-menu-region" class="pillbtn" title="Draw the Menu ROI box (saved per game)">MenuBox</button>
       <button id="pill-cancel" class="pillbtn danger hidden" title="Abort the current LLM call">Cancel</button>
       <button id="pill-filter" class="pillbtn" title="Cycle OCR text filter">Filter: Off</button>
       <button id="pill-preview" class="pillbtn" title="Preview cropped/filtered frame">Preview</button>
@@ -38,6 +40,11 @@
     <div id="translation-box" class="hidden">
       <span id="speaker-badge" class="hidden"></span>
       <span id="translated-text"></span>
+    </div>
+
+    <div id="menu-box" class="hidden" title="Click to dismiss menu translation">
+      <div id="menu-title">Menu</div>
+      <div id="menu-text"></div>
     </div>
 
     <div id="preview-box" class="hidden" title="Click to dismiss preview">

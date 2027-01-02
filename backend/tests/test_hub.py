@@ -421,3 +421,29 @@ def test_memory_hook_buffers_mid_sentence_lines():
         assert trs[0]["original"] == "逆に言えば、もはや一生の生活を余儀なくされる。"
 
     asyncio.run(run())
+
+
+def test_load_rom_profile_falls_back_to_rom_name(tmp_path: Path, monkeypatch):
+    import json
+
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    saved = {
+        "rom_name": "Pro Student G (uncensored)",
+        "rom_hash": "OLDHASH123",
+        "glossary": {"ルパン": "Lupin"},
+        "ocr_filter": "white",
+    }
+    (profiles / "OLDHASH123.json").write_text(json.dumps(saved), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    async def run():
+        sess = make_session()
+        sess.rom_name = "Pro Student G (uncensored)"
+        sess.rom_hash = "NEWHASH456"
+        await sess._load_rom_profile()
+        assert sess.rom_hash == "OLDHASH123"
+        assert sess.glossary == {"ルパン": "Lupin"}
+        assert sess.ocr_filter == "white"
+
+    asyncio.run(run())
